@@ -102,7 +102,7 @@ def build_user_prompt(result: AnonymizationResult) -> str:
     if result.anonymized_email:
         parts.append(f"--- ANONYMIZED REJECTION EMAIL (GERMAN) ---\n{result.anonymized_email}")
 
-    mirrored = [m for m in result.mappings if m.error_mirrored]
+    mirrored = [m for m in result.used_mappings if m.error_mirrored]
     if mirrored:
         err_lines = [f"• {m.category.value if hasattr(m.category, 'value') else m.category}: {m.diagnostic_note}" for m in mirrored]
         parts.append(f"--- DETECTED / MIRRORED DEFECTS ---\n" + "\n".join(err_lines))

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import email
 from email import policy
+from email.errors import HeaderParseError
+from email.header import decode_header, make_header
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from py_seudo.email.html_text import HtmlText, looks_like_html
 from py_seudo.email.names import NameDetector, NameHit, NameRole
+from py_seudo.loaders import PDF_MARKER_RE, UnreadableInput, is_pdf_part, pdf_marker, pdf_text
 from py_seudo.models import MappingEntry, ReplacementCategory, Suspicion
 from py_seudo.patterns import (
     IBAN_PLACEHOLDER,
@@ -36,6 +39,7 @@ class _Span:
     priority: int
     error_mirrored: bool = False
     diagnostic_note: str = ""
+    variant_of: str = ""
 
 
 # Prioritaeten: was aus der ESOL-Datei bekannt ist, schlaegt jede Heuristik.
@@ -117,6 +121,18 @@ _SURNAMES_POOL: Sequence[str] = (
 )
 
 
+def decode_header_text(value: object) -> str:
+    """``=?utf-8?B?...?=`` lesbar machen, damit Namen darin erkannt werden."""
+    text = str(value)
+    if "=?" in text:
+        try:
+            text = str(make_header(decode_header(text)))
+        except (HeaderParseError, LookupError, UnicodeError, ValueError):
+            # Nicht lesbar heisst nicht pruefbar -- dann lieber ohne Betreff.
+            return "[py-seudo: Betreff nicht lesbar, entfernt]"
+    return re.sub(r"\s*[\r\n]+\s*", " ", text)
+
+
 class EmailAnonymizer:
     """Sanitizes email headers, contact signatures, and harmonizes body text
 
@@ -189,6 +205,7 @@ class EmailAnonymizer:
         self._female_first_pool_idx = 0
         self._male_first_pool_idx = 0
         self._person_counter = self._highest_used_index()
+        self._load_known_contacts()
 
     # ------------------------------------------------------------------
     # Einstieg
@@ -270,10 +287,11 @@ class EmailAnonymizer:
         if msg.get_content_maintype() != "multipart":
             self._strip_content_type_params(msg)
 
+        sanitized_subj: Optional[str] = None
         if "subject" in msg:
-            orig_subj = msg["subject"]
+            orig_subj = decode_header_text(msg["subject"])
             sanitized_subj = self._apply_replacements(orig_subj, section="Betreff")
-            msg.replace_header("subject", sanitized_subj)
+            msg.replace_header("subject", self._SUBJECT_MARK)
 
         # Process payload
         if msg.is_multipart():
@@ -284,12 +302,18 @@ class EmailAnonymizer:
         else:
             self._sanitize_part(msg, 0, top_level=True)
 
-        return msg.as_string(), self.email_mappings
+        text = msg.as_string()
+        if sanitized_subj is not None:
+            # Lesbar statt kodiert: Sonst koennte weder die Abschlusspruefung noch
+            # der Anwender einen uebrig gebliebenen Namen im Betreff sehen.
+            text = text.replace(self._SUBJECT_MARK, sanitized_subj, 1)
+        return text, self.email_mappings
 
     # ------------------------------------------------------------------
     # MIME-Teile
     # ------------------------------------------------------------------
 
+    _SUBJECT_MARK = "py-seudo-betreff-0f3a"
     _TEXT_TYPES = ("text/plain", "text/html")
 
     @staticmethod
@@ -310,8 +334,28 @@ class EmailAnonymizer:
     @staticmethod
     def _payload_size(part: email.message.Message) -> str:
         raw = part.get_payload(decode=True)
-        size = len(raw) if isinstance(raw, (bytes, bytearray)) else len(str(part.get_payload()))
+        noted = str(part.get_param("x-size") or "")
+        size = int(noted) if noted.isdigit() else len(raw) if isinstance(raw, (bytes, bytearray)) else len(str(part.get_payload()))
         return f"{size / 1024:.0f} KB" if size >= 1024 else f"{size} Byte"
+
+    def _pdf_to_text(self, part: email.message.Message, idx: int) -> None:
+        """PDF-Anhang (Fehlerprotokoll) in einen Textanhang umwandeln.
+
+        Ohne lesbaren Text (Scan, Passwort, defekt) bleibt die PDF ein Anhang
+        wie jeder andere und wird durch einen Platzhalter ersetzt.
+        """
+        if not is_pdf_part(part):
+            return
+        try:
+            text = pdf_text(part.get_payload(decode=True) or b"")
+        except UnreadableInput:
+            return
+        for h in list(part.keys()):
+            del part[h]
+        part["Content-Type"] = 'text/plain; charset="utf-8"'
+        part["Content-Transfer-Encoding"] = "8bit"
+        part["Content-Disposition"] = "attachment"
+        part.set_payload(f"{pdf_marker(idx)}\n{text}\n")
 
     def _sanitize_part(
         self, part: email.message.Message, idx: int, top_level: bool = False
@@ -320,11 +364,13 @@ class EmailAnonymizer:
 
         * Container (multipart/*): nur unkritische Header behalten.
         * Text (text/plain, text/html), auch als Anhang: durch die Ersetzung.
-        * Alles andere (PDF, Bilder, angehaengte E-Mails ...): durch einen
+        * PDF mit lesbarem Text: als Textanhang, immer zur Pruefung gemeldet.
+        * Alles andere (Bilder, Scans, angehaengte E-Mails ...): durch einen
           Platzhalter ersetzt. Der Inhalt laesst sich nicht pruefen.
         * Schlaegt die Ersetzung fehl, wird der Teil entfernt statt im
           Klartext stehen zu bleiben, und als Verdachtsfall gemeldet.
         """
+        self._pdf_to_text(part, idx)
         ctype = part.get_content_type()
         label = "Nachrichtentext" if top_level else f"Teil {idx}"
 
@@ -471,6 +517,16 @@ class EmailAnonymizer:
                 span.description,
                 error_mirrored=span.error_mirrored,
                 diagnostic_note=span.diagnostic_note,
+                variant_of=span.variant_of,
+            )
+
+        for marker in PDF_MARKER_RE.finditer(text):
+            # Tabellen und Formulare verlieren in der PDF ihren Zusammenhang; Namen
+            # ohne Anrede sind dann nicht sicher erkennbar.
+            self._add_suspicion(
+                Suspicion(marker.group(0), text.count("\n", 0, marker.start()) + 1,
+                          "Text aus einer PDF – bitte vollständig auf Namen prüfen"),
+                section,
             )
 
         for suspicion in detector.suspicions(text, [(s.start, s.end) for s in accepted]):
@@ -547,6 +603,7 @@ class EmailAnonymizer:
                         category=entry.category,
                         description=f"Andere Schreibweise von: {orig_key}",
                         priority=_PRIO_VARIANT if found != orig_key else _PRIO_MAPPING,
+                        variant_of=orig_key if found != orig_key else "",
                     )
                 )
         return spans
@@ -667,6 +724,7 @@ class EmailAnonymizer:
                     replacement=pseudo,
                     category=ReplacementCategory.KVNR,
                     description="Versichertennummer im Text",
+                    variant_of=kvnr if raw != kvnr else "",
                     priority=_PRIO_KVNR,
                     error_mirrored=mirrored,
                     diagnostic_note=note,
@@ -725,6 +783,7 @@ class EmailAnonymizer:
                         replacement=pseudo,
                         category=ReplacementCategory.PRACTICE_IK,
                         description="Praxis-IK im Text",
+                        variant_of=p_ik if m.group(0) != p_ik else "",
                         priority=_PRIO_IK,
                     )
                 )
@@ -751,6 +810,28 @@ class EmailAnonymizer:
             for match in re.finditer(r"_(\d+)\b", entry.pseudonym):
                 highest = max(highest, int(match.group(1)))
         return highest
+
+    def _load_known_contacts(self) -> None:
+        """Kontaktpersonen aus frueheren E-Mails des Falls: gleicher Name, gleicher Ersatz."""
+        for orig, entry in self.shared_mappings.items():
+            if entry.category != ReplacementCategory.CONTACT_PERSON:
+                continue
+            tokens = entry.pseudonym.split()
+            if not tokens:
+                continue
+            surname = tokens[-1]
+            self._used_surnames.add(surname)
+            first = tokens[0] if len(tokens) > 1 and tokens[0][:1].isupper() else ""
+            gender = "f" if first in _FEMALE_FIRST_NAMES_POOL else "m"
+            if first:
+                (self._used_female_first if gender == "f" else self._used_male_first).add(first)
+            key = (NameRole.CONTACT, self._surname_key(orig))
+            if first or key not in self._person_data:
+                self._person_data[key] = {
+                    "gender": gender, "salutation_known": bool(first),
+                    "first_name": first or (_FEMALE_FIRST_NAMES_POOL if gender == "f" else _MALE_FIRST_NAMES_POOL)[-1],
+                    "surname": surname, "idx": 0,
+                }
 
     def _claim_index(self, hit: NameHit) -> int:
         """Nummer aus einem bestehenden ESOL-Mapping uebernehmen, sonst neue vergeben."""
@@ -916,6 +997,7 @@ class EmailAnonymizer:
         count: int = 1,
         error_mirrored: bool = False,
         diagnostic_note: str = "",
+        variant_of: str = "",
     ) -> None:
         """Add to list of mappings detected/applied in this email."""
         for existing in self.email_mappings:
@@ -936,5 +1018,6 @@ class EmailAnonymizer:
                 description=description,
                 error_mirrored=error_mirrored,
                 diagnostic_note=diagnostic_note,
+                variant_of=variant_of,
             )
         )

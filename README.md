@@ -55,8 +55,9 @@ Falls die Erkennung eine Stelle übersehen hat oder man gezielt eigene Dummy-Wer
 
 - Gleiche Pseudonyme wie in der ESOL-Datei (derselbe Dummy-Name, dieselbe Dummy-KVNR).
 - **Header-Allowlist:** Nur `From`, `To`, `Cc` (pseudonymisiert), `Date`, `Subject`, `MIME-Version` und `Content-*` bleiben; alle anderen Kopfzeilen (`Reply-To`, `Return-Path`, `X-…` usw.) werden entfernt.
-- **Anhänge:** Nicht-Text-Anhänge (PDF, Bilder, angehängte E-Mails) werden durch einen sichtbaren Platzhalter ersetzt. Text-Anhänge werden anonymisiert und neutral umbenannt. Lässt sich ein Textteil nicht sicher verarbeiten, wird er entfernt und gemeldet.
-- **Binärdateien wie Outlook-`.msg`** werden abgelehnt – bitte als `.eml` oder „Nur Text“ speichern.
+- **Betreff:** Kodierte Betreffzeilen (`=?utf-8?…?=`) werden vor der Prüfung lesbar gemacht.
+- **Anhänge:** Bei PDF-Anhängen mit lesbarem Text wird der Text übernommen, anonymisiert und immer zur Prüfung gemeldet. Andere Nicht-Text-Anhänge (Bilder, Scans, angehängte E-Mails) werden durch einen sichtbaren Platzhalter ersetzt. Text-Anhänge werden anonymisiert und neutral umbenannt. Lässt sich ein Textteil nicht sicher verarbeiten, wird er entfernt und gemeldet.
+- **Outlook-`.msg`** und PDF-Protokolle lassen sich direkt laden. Andere Binärdateien, PDF-Scans ohne Text und Nachrichten, die nur RTF enthalten, werden abgelehnt.
 - Automatische Maskierung von E-Mail-Adressen, Versichertennummern, Geburtsdaten (mit Kontext), Telefon- und Faxnummern. Ziffernketten im Kontext von IK, Beleg- oder Rechnungsnummern werden nicht als Telefonnummer behandelt.
 - **Kontextbasierte Namenserkennung:** Namen aus Anreden (`Sehr geehrte Frau …`), Titeln (`Dr. med. …`), Feldbeschriftungen (`Patient:`, `Verordnender Arzt:`) und Signaturen werden mit realistischen deutschen Namen ersetzt (z. B. `Frau Schmidt`, `Ulla Winkler`).
 - **Umlaut-Erhalt:** Verlustfreies UTF-8-Encoding schützt deutsche Sonderzeichen (ä, ö, ü, ß).
@@ -86,6 +87,26 @@ Um Fehleranalysen und abgewiesene Abrechnungsdaten nahtlos mit internationalen S
   - **Hinweis:** Für den Versand an Cloud-Anbieter ist ein Vertrag zur Auftragsverarbeitung mit dem Anbieter und die Freigabe durch den Datenschutz erforderlich.
 - **Benutzeroberfläche:** Eigener Reiter `🇬🇧 Englisch (Summary & E-Mail)` mit Live-Vorschau, Bearbeitungsmöglichkeit (`✏️ Manuell bearbeitbar`), Anbieter-Auswahl und Einstellungsdialog (`⚙️ API-Einstellungen`).
 - **Automatischer Export:** Wird beim Klick auf *„💾 Anonymisierte Dateien speichern...“* automatisch als zusätzliche Textdatei in das Zielverzeichnis exportiert.
+
+### 8. 🗂️ Neu: Fallakte, Rückübersetzung, Auftragsdatei und Stapel
+
+- **Fallakte (`.pseudofall`):** Speichert die Zuordnungen eines Falls. Wird die Akte vor einer Korrekturlieferung geöffnet, erhalten bekannte Patienten, Ärzte und Rechnungen dieselben Pseudonyme, neue bekommen freie Nummern. Freigaben werden nicht übernommen.
+  - Verschlüsselung über die Windows-Datenschutz-API (DPAPI): kein Passwort, aber **nur mit demselben Windows-Konto auf demselben PC lesbar**. Eine Akte ist damit keine Sicherung für einen anderen Rechner. Ohne DPAPI (Linux, macOS) wird das Speichern verweigert.
+  - Vorgeschlagener Ort: `%LOCALAPPDATA%\py-seudo\Faelle` (nicht synchronisiert). Nicht mehr benötigte Akten bitte löschen, sie enthalten Klardaten.
+- **Rückübersetzung:** Der Reiter `↩️ Rückübersetzung` setzt in Antworten der Entwickler (Text, `.eml`, `.msg`, PDF, korrigierte Abrechnungsdatei) wieder die echten Werte ein, nur lokal. Pseudonyme, die für mehrere Werte stehen (z. B. `Musterort`), bleiben stehen und werden mit Zeile gemeldet. Gewöhnliche Ersatznamen (`Schmidt`) werden zum Gegenlesen aufgelistet. **Das Ergebnis enthält Klardaten.**
+- **Auftragsdatei (`.AUF`, 348 Stellen):** Praxis-IK, logischer Dateiname und Absender-E-Mail werden ersetzt, Feldlängen und technische Angaben (Datum, Größen, Zeichensatz, Fehlernummern) bleiben.
+- **Stapel:** Verarbeitet alle Fälle eines Ordners. Dateien werden über Unterordner, Dateinamen und eindeutige Kennungen zugeordnet, Mehrdeutiges wird gemeldet statt geraten. Fälle mit offenen Verdachtsfällen werden nicht geschrieben und lassen sich einzeln im Hauptfenster prüfen.
+
+#### Kommandozeile
+
+```bash
+py-seudo-cli anonymize --esol ESOL0001 --auftrag ESOL0001.AUF --email antwort.msg --out aus --fall fall.pseudofall
+py-seudo-cli batch eingang --out aus --dry-run      # nur Zuordnung anzeigen
+py-seudo-cli batch eingang --out aus --fallakten
+py-seudo-cli reverse antwort.txt --fall fall.pseudofall --out antwort_klartext.txt
+```
+
+Rückgabewerte: `0` fertig, `1` Fehler, `2` falscher Aufruf, `3` offene Verdachtsfälle (nichts geschrieben, bei `batch` nur die betroffenen Fälle). Freigeben geht nur in der Oberfläche. Aus dem Quellcode: `uv run py-seudo-cli …`.
 
 ---
 
@@ -134,7 +155,7 @@ Das Projekt verfügt über ein optimiertes Build-Skript ([build_exe.py](file:///
 uv run python build_exe.py
 ```
 
-Die fertige `.exe` befindet sich anschließend im Ordner `dist/py-seudo.exe`.
+Die fertigen Dateien befinden sich anschließend im Ordner `dist`: `py-seudo.exe` (Oberfläche) und `py-seudo-cli.exe` (Kommandozeile).
 
 ---
 
@@ -163,6 +184,9 @@ uv run pytest --cov=py_seudo --cov-report=term-missing
 - `tests/test_verify.py`: Abschlussprüfung, Freigaben und Sperre des KI-Versands.
 - `tests/test_email_hardening.py` & `test_esol_hardening.py`: Header, Anhänge, Binärdateien, Telefonerkennung, unbekannte Segmente, Pseudonym-Konsistenz, Leistungsdaten.
 - `tests/test_translation_security.py`: HTTPS-Pflicht, Modellnamen, Gemini-Header, Richtlinie, Schlüsselablage.
+- `tests/test_loaders.py` & `test_order_file.py`: Outlook-`.msg`, PDF, kodierte Betreffzeilen, Auftragsdatei.
+- `tests/test_casefile.py` & `test_reverse.py`: Fallakte, stabile Pseudonyme über mehrere Lieferungen, Rückübersetzung.
+- `tests/test_batch_cli.py` & `test_support_gui.py`: Stapel, Kommandozeile und Bedienung.
 - `tests/test_export_paths.py`: Neutrale Dateinamen und Erkennung synchronisierter Ordner.
 
 ---

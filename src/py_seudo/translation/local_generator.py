@@ -188,7 +188,7 @@ class LocalReportGenerator:
             f"{sep}",
         ]
 
-        mirrored_errors = [m for m in result.mappings if m.error_mirrored]
+        mirrored_errors = [m for m in result.used_mappings if m.error_mirrored]
         suspicions = result.suspicions
 
         if mirrored_errors:
@@ -226,7 +226,7 @@ class LocalReportGenerator:
 
         lines.append("")
         lines.append("Summary Statistics:")
-        lines.append(f"  • Unique Pseudonymized Entities: {len(result.mappings)}")
+        lines.append(f"  • Unique Pseudonymized Entities: {len(result.used_mappings)}")
         lines.append(f"  • Total Replacements across Files: {result.total_replacements}")
 
         return "\n".join(lines)

@@ -8,11 +8,14 @@ authors = [
     { name = "Daniel Rösch" }
 ]
 dependencies = [
+    "olefile>=0.47",
+    "pypdf>=5",
     "pyside6>=6.6.0",
 ]
 
 [project.scripts]
 py-seudo = "py_seudo.main:main"
+py-seudo-cli = "py_seudo.cli:main"
 
 [build-system]
 requires = ["hatchling"]

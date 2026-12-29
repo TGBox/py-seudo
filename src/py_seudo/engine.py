@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from py_seudo.edifact.anonymizer import EsolAnonymizer
+from py_seudo.edifact.order_file import OrderFileAnonymizer
 from py_seudo.email.anonymizer import EmailAnonymizer
-from py_seudo.models import AnonymizationResult, MappingEntry, Suspicion
+from py_seudo.loaders import looks_like_order
+from py_seudo.models import AnonymizationResult, CaseState, MappingEntry, Suspicion
 from py_seudo.validators import RejectionInspector
 from py_seudo.verify import recheck
 
@@ -26,6 +29,7 @@ class PseudoEngine:
     def reject_binary(text: str, label: str) -> None:
         """Binaerdateien ablehnen statt sie unverarbeitet durchzureichen.
 
+        Lesbare Binaerformate wandelt :mod:`py_seudo.loaders` vorher in Text um.
         Outlook-.msg (OLE-Container) und andere Binaerformate enthalten den Text
         z. B. in UTF-16 -- kein Erkenner greift, die Datei liefe unveraendert
         durch. Erkennung ueber die OLE-Signatur bzw. NUL-Bytes.
@@ -44,36 +48,65 @@ class PseudoEngine:
                 f"sicher anonymisiert werden.{hint}"
             )
 
-    def process(self, esol_text: str = "", email_text: str = "") -> AnonymizationResult:
-        """Run complete anonymization pipeline across ESOL file and Email."""
+    def process(
+        self,
+        esol_text: str = "",
+        email_text: str = "",
+        order_text: str = "",
+        prior: Optional[CaseState] = None,
+    ) -> AnonymizationResult:
+        """Run complete anonymization pipeline across ESOL file and Email.
+
+        *order_text*: Auftragsdatei zur Abrechnung. *prior*: Stand aus der
+        Fallakte, damit bekannte Werte dieselben Pseudonyme erhalten.
+        """
+        if looks_like_order(esol_text):
+            raise ValueError("Das ist eine Auftragsdatei, keine Abrechnungsdatei. Bitte in das Feld „Auftragsdatei“ laden.")
+        if order_text.strip() and not looks_like_order(order_text):
+            raise ValueError("Die Auftragsdatei hat nicht den erwarteten Aufbau (348 Stellen, Beginn 500000).")
         self.reject_binary(esol_text, "ESOL-Datei")
         self.reject_binary(email_text, "E-Mail")
+        self.reject_binary(order_text, "Auftragsdatei")
         result = AnonymizationResult(
             original_esol=esol_text,
             original_email=email_text,
+            original_order=order_text,
         )
 
-        shared_mappings: Dict[str, MappingEntry] = {}
-        practice_iks: List[str] = []
-        kassen_iks: List[str] = []
+        prior = prior or CaseState()
+        shared_mappings: Dict[str, MappingEntry] = {
+            m.original: replace(m, count=0) for m in prior.mappings
+        }
+        practice_iks: List[str] = list(prior.practice_iks)
+        kassen_iks: List[str] = list(prior.kassen_iks)
+        result.practice_iks, result.kassen_iks = practice_iks, kassen_iks
+        result.counters, result.patient_ids = dict(prior.counters), dict(prior.patient_ids)
 
         # 0. Pre-inspect rejection email to discover reported errors (checksum, status, duplicates)
         known_defects: Dict[str, Dict[str, str]] = {}
         if email_text.strip():
             known_defects = RejectionInspector.inspect(email_text)
 
-        # 1. Process ESOL file first if provided
-        if esol_text.strip():
+        # 1. Process ESOL file (and the order file that belongs to it) first
+        if esol_text.strip() or order_text.strip():
             esol_anon = EsolAnonymizer(
                 esol_text,
                 specified_practice_ik=self.specified_practice_ik,
                 known_defects=known_defects,
+                prior=prior,
             )
             anon_esol_text, esol_mappings = esol_anon.anonymize()
             result.anonymized_esol = anon_esol_text
+            if order_text.strip():
+                order_anon = OrderFileAnonymizer(order_text, esol_anon)
+                result.anonymized_order = order_anon.anonymize()
+                esol_anon.suspicions.extend(order_anon.suspicions)
+                esol_mappings = list(esol_anon.detected_entities.values())
             result.practice_iks = list(esol_anon.practice_iks)
             result.kassen_iks = list(esol_anon.kassen_iks)
             result.suspicions.extend(esol_anon.suspicions)
+            result.counters = esol_anon.counters()
+            result.patient_ids = esol_anon.patient_ids
 
             practice_iks = result.practice_iks
             kassen_iks = result.kassen_iks

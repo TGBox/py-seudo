@@ -83,3 +83,8 @@ SLGA*
 # Ausnahme: die synthetischen Fixtures der Testsuite (enthalten keine Echtdaten)
 !tests/data/
 !tests/data/**
+
+# Fallakten und Rueckuebersetzungen enthalten Klardaten
+*.pseudofall
+*_klartext*
+py-seudo_stapel_*/
