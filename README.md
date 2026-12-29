@@ -14,13 +14,16 @@
 ## ✨ Hauptfunktionen
 
 ### 1. 🔒 DSGVO-konforme Pseudonymisierung
+
 - **Patientendaten:** Namen, Vornamen, Anschriften und KVNRs werden durch syntaktisch valide Dummy-Werte ersetzt.
 - **Geburtsdaten:** Das Geburtsjahr bleibt zur Prüfung von Volljährigkeit und Zuzahlungsbefreiung (§ 32 SGB V) erhalten, Tag und Monat werden standardisiert (`15.06.JJJJ` bzw. `JJJJ0615`).
 - **Praxisdaten:** Eigene Praxis-IKs (9 Ziffern), Rechnungsnummern, Praxisadressen und Verordnungs-/Belegnummern werden neutralisiert.
 - **Arztdaten:** Arzt-Namen, LANR (Lebenslange Arztnummer) und BSNR (Betriebsstättennummer) werden pseudonymisiert.
 
 ### 2. ⚠️ Neu in v1.0: Fehler-Spiegelung (Fault-Preserving Anonymization)
+
 Wenn eine Abrechnung von der Krankenkasse abgewiesen wurde (z. B. wegen Tippfehlern in der IK, ungültiger KVNR-Prüfziffer oder doppelter Rechnungsnummer), durften diese Werte bisher nicht einfach durch fehlerfreie Standard-Dummies ersetzt werden, da Entwickler den Ablehnungsgrund sonst nicht mehr nachvollziehen konnten. `py-seudo` spiegelt Fehler mathematisch und syntaktisch:
+
 - **Amtliche Prüfziffernverfahren:**
   - **Institutionskennzeichen (IK):** Vollständige Implementierung des **ARGE-IK Modulo-10-Verfahrens** über die Stellen 3 bis 8 (Gewichtung `[2, 1, 2, 1, 2, 1]`, Einerstelle der Quersumme).
   - **Krankenversichertennummer (KVNR):** Vollständige Implementierung der Richtlinie nach **§ 290 SGB V** (Buchstabencode A=01..Z=26 + 8 Ziffern mit Modulo-10-Prüfziffer).
@@ -30,13 +33,16 @@ Wenn eine Abrechnung von der Krankenkasse abgewiesen wurde (z. B. wegen Tippfehl
 - **Status-Badges:** Im Ersetzungsprotokoll sofort erkennbar an `⚠️ Gespiegelt` (Orange) mit Diagnose-Tooltip vs. `✓ Valide` (Grün).
 
 ### 3. ✏️ Neu in v1.0: Manuelle Nachbearbeitung & Korrekturen
+
 Falls die Erkennung eine Stelle übersehen hat oder man gezielt eigene Dummy-Werte verwenden möchte:
+
 - **In-Place-Editing im Ersetzungsprotokoll:** Doppelklick auf die Spalte *Pseudonym (Ersetzt)* erlaubt die direkte Anpassung. Die Änderung wird **sofort global** in beiden Dokumenten (ESOL & E-Mail) synchronisiert.
 - **Button `➕ Neue Ersetzung...`:** Erlaubt das freie Hinzufügen neuer Ersetzungsregeln (Originalwert $\rightarrow$ Pseudonym + Kategorie). Alle Vorkommen in Abrechnung und E-Mail werden auf Knopfdruck ersetzt.
 - **Direkt editierbare Textvorschau:** Die rechte Seite der Diff-Ansicht ist nicht schreibgeschützt, sondern frei editierbar (`✏️ Manuell bearbeitbar`). Änderungen fließen direkt in das Speichern und Kopieren ein.
 - **Optische Kennzeichnung:** Manuell bearbeitete Einträge werden mit dem Badge `✏️ Manuell` hervorgehoben.
 
 ### 4. 🩺 Erhalt der technischen Analysedaten
+
 - **Kostenträger-IKs (Krankenkassen):** Bleiben vollständig unverändert erhalten.
 - **Diagnosen (ICD-10):** Codes wie `M54.5` bleiben erhalten.
 - **Abrechnungspositionen:** Heilmittel-Positionsnummern (z. B. `21201`), Tarife, Mengen und Beträge bleiben für die Fehlersuche exakt erhalten.
@@ -46,6 +52,7 @@ Falls die Erkennung eine Stelle übersehen hat oder man gezielt eigene Dummy-Wer
 - **Leistungsdaten bleiben:** Geburtsdaten werden über den DTM-Qualifier erkannt; ein Datum direkt nach einem Patienten-`NAD` gilt nur dann als Geburtsdatum, wenn es mehr als zwei Jahre vor dem Dateidatum liegt.
 
 ### 5. ✉️ Konsistente E-Mail-Bereinigung & Namenserkennung
+
 - Gleiche Pseudonyme wie in der ESOL-Datei (derselbe Dummy-Name, dieselbe Dummy-KVNR).
 - **Header-Allowlist:** Nur `From`, `To`, `Cc` (pseudonymisiert), `Date`, `Subject`, `MIME-Version` und `Content-*` bleiben; alle anderen Kopfzeilen (`Reply-To`, `Return-Path`, `X-…` usw.) werden entfernt.
 - **Anhänge:** Nicht-Text-Anhänge (PDF, Bilder, angehängte E-Mails) werden durch einen sichtbaren Platzhalter ersetzt. Text-Anhänge werden anonymisiert und neutral umbenannt. Lässt sich ein Textteil nicht sicher verarbeiten, wird er entfernt und gemeldet.
@@ -55,6 +62,7 @@ Falls die Erkennung eine Stelle übersehen hat oder man gezielt eigene Dummy-Wer
 - **Umlaut-Erhalt:** Verlustfreies UTF-8-Encoding schützt deutsche Sonderzeichen (ä, ö, ü, ß).
 
 ### 6. ⚠️ Restrisiko-Meldung & lückenloser Audit-Trail
+
 - **Abschlussprüfung:** Nach jeder Anonymisierung und jeder manuellen Änderung prüft `verify.py` ESOL, E-Mail und englischen Report auf übrig gebliebene Versichertennummern, Kennnummern, Geburtsdaten, E-Mail-Adressen, Telefonnummern, PLZ mit Ort und nicht ersetzte Originale.
 - **Exportsperre:** Solange eine Stelle offen ist, sind Speichern, Einzel-Export, Kopieren und KI-Versand gesperrt. Über *„🔎 Verdachtsfälle prüfen…“* wird jede Stelle einzeln ersetzt oder ausdrücklich freigegeben.
 - **Neutrale Dateinamen:** Exporte übernehmen den Eingabenamen nur, wenn er eine technische Kennung ist (z. B. `ESOL0001`); vor dem Überschreiben wird gefragt.
@@ -64,7 +72,9 @@ Falls die Erkennung eine Stelle übersehen hat oder man gezielt eigene Dummy-Wer
 - **Sicherheit:** Zuordnungen verbleiben standardmäßig ausschließlich im RAM. Der Audit-Export enthält Klardaten; beim Speichern in einen synchronisierten Ordner (OneDrive, Dropbox, Netzlaufwerk) wird gewarnt.
 
 ### 7. 🇬🇧 Neu: Englischer Entwickler-Report & E-Mail-Übersetzung
+
 Um Fehleranalysen und abgewiesene Abrechnungsdaten nahtlos mit internationalen Softwareentwicklern teilen zu können, erstellt `py-seudo` automatisch einen kombinierten englischen Übergabereport (`*_summary_and_email_en.txt`):
+
 - **Strukturierter Aufbau (strikt ohne personenbezogene Segmentauszüge):**
   1. **Summary of Problems & Rejection Reasons:** Technische Zusammenfassung der Abweisungsgründe (z. B. Prüfzifferndefekte, unzulässige Sonderzeichen, Doppelabrechnungen oder Diagnose-/Heilmittel-Konflikte) mit konkreten Hinweisen für Entwickler zur Fehlerbehebung im Code.
   2. **Vollständige E-Mail-Übersetzung:** Kontexttreue Übersetzung der anonymisierten Kassen-E-Mail ins Englische unter Erhalt aller Dummy-Identifikatoren.
@@ -93,9 +103,11 @@ Um Fehleranalysen und abgewiesene Abrechnungsdaten nahtlos mit internationalen S
 ## 🚀 Schnellstart
 
 ### Option 1: Standalone `.exe` (Empfohlen für Endanwender)
+
 Laden Sie einfach die portable Datei `dist/py-seudo.exe` herunter und starten Sie diese per Doppelklick (Windows 10 / 11, keine Installation oder Python erforderlich).
 
 ### Option 2: Ausführen aus dem Quellcode (mit `uv`)
+
 Voraussetzung: Python >= 3.11 und [uv](https://docs.astral.sh/uv/)
 
 ```bash
@@ -138,7 +150,8 @@ uv run pytest
 uv run pytest --cov=py_seudo --cov-report=term-missing
 ```
 
-### Test-Aufbau:
+### Test-Aufbau
+
 - `tests/test_translation_local.py`: Tests für den lokalen Offline-Report-Generator, EDIFACT-Segmentanalyse und E-Mail-Übersetzung.
 - `tests/test_translation_api.py`: Tests für OpenAI-, Gemini- und Claude-API-Integrationen, Mock-Aufrufe, Fehlerbehandlung und QSettings.
 - `tests/test_translation_gui.py`: Tests für den Reiter `EnglishTabWidget`, `ApiSettingsDialog`, Zwischenablage und automatischen Export.
@@ -155,4 +168,5 @@ uv run pytest --cov=py_seudo --cov-report=term-missing
 ---
 
 ## 📄 Lizenz & Datenschutzhinweis
+
 Entwickelt für den datenschutzkonformen Austausch von Abrechnungs- und Fehlerdaten gemäß DSGVO. Achten Sie bei der Weitergabe von Mappings darauf, dass diese ausschließlich lokal zur internen Zuordnung verbleiben und niemals öffentlich geteilt werden.
