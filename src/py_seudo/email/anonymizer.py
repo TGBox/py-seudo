@@ -4,11 +4,21 @@ from __future__ import annotations
 import email
 from email import policy
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from py_seudo.email.html_text import HtmlText, looks_like_html
 from py_seudo.email.names import NameDetector, NameHit, NameRole
 from py_seudo.models import MappingEntry, ReplacementCategory, Suspicion
+from py_seudo.patterns import (
+    IBAN_PLACEHOLDER,
+    IBAN_RE,
+    KVNR_LOOSE_RE,
+    compact,
+    find_streets,
+    find_variants,
+)
 from py_seudo.validators import generate_mirrored_kvnr
 
 
@@ -30,11 +40,14 @@ class _Span:
 
 # Prioritaeten: was aus der ESOL-Datei bekannt ist, schlaegt jede Heuristik.
 _PRIO_MAPPING = 40
+_PRIO_VARIANT = 35
 _PRIO_NAME = 30
 _PRIO_EMAIL = 20
+_PRIO_IBAN = 18
 _PRIO_KVNR = 16
 _PRIO_IK = 15
 _PRIO_BIRTHDATE = 12
+_PRIO_STREET = 11
 _PRIO_PHONE = 10
 
 # Geburtsdatum nur mit Kontext -- ein nacktes Datum ist meist Rechnungs- oder
@@ -140,7 +153,7 @@ class EmailAnonymizer:
     })
     PART_HEADER_ALLOWLIST = frozenset({"content-type", "content-transfer-encoding"})
     EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-    KVNR_REGEX = re.compile(r"\b[A-Z]\d{9}\b")
+    KVNR_REGEX = KVNR_LOOSE_RE
     IK_REGEX = re.compile(r"\b\d{9}\b")
 
     # Domains, die von py-seudo selbst erzeugt werden und daher nicht erneut
@@ -156,7 +169,8 @@ class EmailAnonymizer:
         practice_iks: Optional[List[str]] = None,
         kassen_iks: Optional[List[str]] = None,
     ):
-        self.raw_email = raw_email
+        # NFC: "ü" aus Mac-Mailprogrammen kommt oft als u + Trema an.
+        self.raw_email = unicodedata.normalize("NFC", raw_email)
         self.shared_mappings = dict(shared_mappings) if shared_mappings else {}
         self.practice_iks = set(practice_iks or [])
         self.kassen_iks = set(kassen_iks or [])
@@ -335,7 +349,10 @@ class EmailAnonymizer:
 
         try:
             text = self._extract_message_text(part)
-            sanitized = self._apply_replacements(text, section=label)
+            if ctype == "text/html":
+                sanitized = self._apply_html(text, section=label)
+            else:
+                sanitized = self._apply_replacements(text, section=label)
         except Exception as exc:  # noqa: BLE001 -- jeder Fehler fuehrt zum Entfernen
             note = f"py-seudo: {label} entfernt, konnte nicht sicher verarbeitet werden ({type(exc).__name__})"
             self._replace_with_placeholder(part, note)
@@ -392,14 +409,29 @@ class EmailAnonymizer:
 
     def _anonymize_plain_text(self) -> Tuple[str, List[MappingEntry]]:
         """Sanitize plain text email content."""
-        sanitized = self._apply_replacements(self.raw_email, section="Text")
+        if looks_like_html(self.raw_email):
+            sanitized = self._apply_html(self.raw_email, section="Text")
+        else:
+            sanitized = self._apply_replacements(self.raw_email, section="Text")
         return sanitized, self.email_mappings
 
     # ------------------------------------------------------------------
     # Ersetzung: ein Durchlauf ueber ueberschneidungsfreie Bereiche
     # ------------------------------------------------------------------
 
+    def _apply_html(self, source: str, section: str = "") -> str:
+        """Wie :meth:`_apply_replacements`, aber auf dem sichtbaren Text von HTML."""
+        doc = HtmlText(unicodedata.normalize("NFC", source))
+        spans = self._plan_replacements(doc.plain, section)
+        return doc.rebuild([(s.start, s.end, s.replacement) for s in spans])
+
     def _apply_replacements(self, text: str, section: str = "") -> str:
+        if not text:
+            return text
+        text = unicodedata.normalize("NFC", text)
+        return self._rebuild(text, self._plan_replacements(text, section))
+
+    def _plan_replacements(self, text: str, section: str = "") -> List[_Span]:
         """Alle Ersetzungen in EINEM Durchlauf.
 
         Frueher lief pro Mapping ein eigenes ``re.sub`` ueber den bereits
@@ -409,15 +441,12 @@ class EmailAnonymizer:
         Originaltext gesammelt, Ueberschneidungen aufgeloest und dann genau
         einmal ersetzt.
         """
-        if not text:
-            return text
-
         mapping_spans = self._mapping_spans(text)
         email_spans = self._email_spans(text)
 
         protected = [(s.start, s.end) for s in mapping_spans + email_spans]
         for entry in self.shared_mappings.values():
-            if entry.pseudonym and len(entry.pseudonym) >= 2:
+            if entry.pseudonym and len(entry.pseudonym) >= 2 and entry.pseudonym in text:
                 for m in re.finditer(rf"\b{re.escape(entry.pseudonym)}\b", text):
                     protected.append((m.start(), m.end()))
 
@@ -428,10 +457,11 @@ class EmailAnonymizer:
         spans += self._ik_spans(text)
         spans += self._kvnr_spans(text)
         spans += self._birthdate_spans(text)
+        spans += self._iban_spans(text)
+        spans += self._street_spans(text)
         spans += self._phone_spans(text)
 
         accepted = self._resolve_overlaps(spans)
-        result = self._rebuild(text, accepted)
 
         for span in accepted:
             self._record_mapping(
@@ -446,7 +476,7 @@ class EmailAnonymizer:
         for suspicion in detector.suspicions(text, [(s.start, s.end) for s in accepted]):
             self._add_suspicion(suspicion, section)
 
-        return result
+        return accepted
 
     @staticmethod
     def _resolve_overlaps(spans: Sequence[_Span]) -> List[_Span]:
@@ -490,7 +520,7 @@ class EmailAnonymizer:
                 continue
 
             pattern = rf"\b{re.escape(orig_key)}\b" if re.match(r"^\w+$", orig_key) else re.escape(orig_key)
-            for m in re.finditer(pattern, text):
+            for m in re.finditer(pattern, text) if orig_key in text else ():
                 spans.append(
                     _Span(
                         start=m.start(),
@@ -504,7 +534,37 @@ class EmailAnonymizer:
                         diagnostic_note=entry.diagnostic_note,
                     )
                 )
+            for start, end in find_variants(text, entry):
+                found = text[start:end]
+                if not (found[:1].isupper() or found[:1].isdigit()):
+                    continue  # "kurz" muss kein Name sein -- meldet die Abschlusspruefung
+                spans.append(
+                    _Span(
+                        start=start,
+                        end=end,
+                        original=found,
+                        replacement=entry.pseudonym,
+                        category=entry.category,
+                        description=f"Andere Schreibweise von: {orig_key}",
+                        priority=_PRIO_VARIANT if found != orig_key else _PRIO_MAPPING,
+                    )
+                )
         return spans
+
+    def _iban_spans(self, text: str) -> List[_Span]:
+        return [
+            _Span(m.start(), m.end(), m.group(0), IBAN_PLACEHOLDER,
+                  ReplacementCategory.OTHER, "IBAN", _PRIO_IBAN)
+            for m in IBAN_RE.finditer(text)
+            if compact(m.group(0)) != IBAN_PLACEHOLDER
+        ]
+
+    def _street_spans(self, text: str) -> List[_Span]:
+        return [
+            _Span(start, end, text[start:end], "Musterstrasse 42",
+                  ReplacementCategory.ADDRESS, "Straße im Text", _PRIO_STREET)
+            for start, end in find_streets(text)
+        ]
 
     def _name_spans(self, text: str, detector: NameDetector) -> List[_Span]:
         """Personennamen, die nur in der E-Mail vorkommen."""
@@ -585,7 +645,8 @@ class EmailAnonymizer:
         """Versichertennummern, die nicht aus der ESOL-Datei bekannt sind."""
         spans = []
         for m in self.KVNR_REGEX.finditer(text):
-            kvnr = m.group(0)
+            raw = m.group(0)
+            kvnr = compact(raw)
             if kvnr in self._own_pseudonyms():
                 continue
             entry = self.shared_mappings.get(kvnr) or next(
@@ -602,7 +663,7 @@ class EmailAnonymizer:
                 _Span(
                     start=m.start(),
                     end=m.end(),
-                    original=kvnr,
+                    original=raw,
                     replacement=pseudo,
                     category=ReplacementCategory.KVNR,
                     description="Versichertennummer im Text",
@@ -653,12 +714,14 @@ class EmailAnonymizer:
         for p_ik in self.practice_iks:
             entry = self.shared_mappings.get(p_ik)
             pseudo = entry.pseudonym if entry else "999000001"
-            for m in re.finditer(rf"\b{re.escape(p_ik)}\b", text):
+            # Auch gruppiert geschrieben: "12 34 56 789"
+            spaced = r"[ \u00a0]?".join(re.escape(ch) for ch in p_ik)
+            for m in re.finditer(rf"\b{spaced}\b", text):
                 spans.append(
                     _Span(
                         start=m.start(),
                         end=m.end(),
-                        original=p_ik,
+                        original=m.group(0),
                         replacement=pseudo,
                         category=ReplacementCategory.PRACTICE_IK,
                         description="Praxis-IK im Text",

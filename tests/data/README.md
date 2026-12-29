@@ -22,3 +22,9 @@ Die Struktur ist aus dem Verhalten des Anonymisierers und einer realen Datei
 abgeleitet, aber nicht gegen die offizielle Spezifikation validiert. Wer eine
 echte Datei zur Hand hat, sollte einmal abgleichen, ob Feldpositionen und
 Qualifier stimmen.
+
+## slla21_ta1_synthetic.txt
+
+Heilmittel-Nachricht mit der Feldbelegung der offiziellen Technischen Anlage 1
+(§ 302 SGB V, Version 21): `NAD` mit Anschrift, `REC` mit Rechnungsnummer und
+Datum, `BES` mit Beträgen, dazu `TXT`, `SKZ` und Diagnosetext. Vollständig erfunden.

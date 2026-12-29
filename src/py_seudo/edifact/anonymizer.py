@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from py_seudo.edifact.tokenizer import EdifactParser, EdifactSegment, serialize_segments
 from py_seudo.models import MappingEntry, ReplacementCategory, Suspicion
@@ -49,6 +49,8 @@ class EsolAnonymizer:
         self._lanr_counter = 0
         self._bsnr_counter = 0
         self._other_counter = 0
+        self._receipt_counter = 0
+        self._after_inv = False  # naechstes NAD gehoert zum INV davor (SLLA)
 
         # Eine Nummer pro Patient: KVNR, Name, Adresse leiten sich daraus ab,
         # damit derselbe Patient ueberall dieselben Pseudonyme bekommt.
@@ -126,6 +128,10 @@ class EsolAnonymizer:
                         self.kassen_iks.add(ik_pos2)
                 elif not ik_pos1 and ik_pos2 and re.match(r"^[A-Za-z0-9]{6,14}$", ik_pos2):
                     self.practice_iks.add(ik_pos2)
+                    # Abrechnungsstelle mit Inkassovollmacht (letztes Feld)
+                    ik_billing = seg.get_element(5, 0).strip()
+                    if re.match(r"^[A-Za-z0-9]{6,14}$", ik_billing):
+                        self.practice_iks.add(ik_billing)
                     # Layout 2: FKT+01++IK_LE+IK_KTR+IK_KTR+IK_LE -- beide
                     # Kostentraeger-Positionen auswerten.
                     for ik_ktr in (ik_pos3, seg.get_element(4, 0).strip()):
@@ -490,40 +496,255 @@ class EsolAnonymizer:
                 pseudo = self._generic_pseudonym(v)
             seg.set_element(i, pseudo, 0)
 
-    def _anonymize_free_text(self, seg: EdifactSegment, line: int) -> None:
-        """FTX: Freitext durch die Namens-/Kontakterkennung der E-Mail schicken.
+    def _anonymize_free_text(
+        self, seg: EdifactSegment, line: int, fields: Optional[Sequence[int]] = None,
+        reason: str = "",
+    ) -> None:
+        """Freitext durch die Namens-/Kontakterkennung der E-Mail schicken.
 
         Freitext ist die Stelle, an der in Fehlerdateien Klarnamen auftauchen.
         Bekannte Werte aus der Datei, Namen mit Kontext ("Patientin ..."),
         Telefonnummern, E-Mail-Adressen und KVNR werden ersetzt. Weil Namen
-        ohne Kontext nicht sicher erkennbar sind, wird jedes FTX zusaetzlich
+        ohne Kontext nicht sicher erkennbar sind, wird das Segment zusaetzlich
         zur Pruefung gemeldet.
+
+        *fields*: Freitextfelder laut Spezifikation; ohne Angabe alle Felder
+        (kurze Codes werden dann uebersprungen).
         """
         from py_seudo.email.anonymizer import EmailAnonymizer  # lokal: vermeidet Zyklus
 
-        for i in range(len(seg.elements)):
-            for c in range(len(seg.elements[i])):
+        has_text = False
+        for i in range(len(seg.elements)) if fields is None else fields:
+            for c in range(len(seg.elements[i]) if i < len(seg.elements) else 0):
                 text = seg.get_element(i, c)
-                if not re.search(r"[A-Za-zÄÖÜäöüß]{3,}", text) or re.fullmatch(r"[A-Z0-9]{1,3}", text.strip()):
+                if fields is None and re.fullmatch(r"[A-Z0-9]{1,3}", text.strip()):
                     continue  # Qualifier / Code
+                if not re.search(r"[A-Za-zÄÖÜäöüß]{2,}|\d{6,}", text):
+                    continue
                 anon = EmailAnonymizer(
                     raw_email=text,
                     shared_mappings=self.detected_entities,
                     practice_iks=list(self.practice_iks),
                     kassen_iks=list(self.kassen_iks),
                 )
-                cleaned = anon._apply_replacements(text, section=f"FTX Zeile {line}")
+                cleaned = anon._apply_replacements(text, section=f"{seg.tag} Zeile {line}")
                 for m in anon.email_mappings:
                     if m.original not in self.detected_entities:
                         self.detected_entities[m.original] = m
                 for sus in anon.suspicions:
                     self.suspicions.append(Suspicion(text=sus.text, line=line, reason=sus.reason))
                 seg.set_element(i, cleaned, c)
-                plain = re.split(r"[+:'?*]", cleaned, maxsplit=1)[0].strip()
-                marker = plain[:60] if len(plain) >= 3 else seg.tag
-                self.suspicions.append(
-                    Suspicion(text=marker, line=line, reason="Freitext (FTX) – bitte auf Namen prüfen")
-                )
+                has_text = has_text or bool(re.search(r"[A-Za-zÄÖÜäöüß]{2,}", cleaned))
+        if has_text or fields is None:
+            self._report_segment(seg, line, reason or f"Freitext ({seg.tag}) – bitte auf Namen prüfen")
+
+    def _report_segment(self, seg: EdifactSegment, line: int, reason: str) -> None:
+        """Ganzes Segment melden.
+
+        Der Meldetext ist das vollstaendige Segment, wie es im Output steht: Eine
+        Freigabe gilt fuer genau diesen Text und nicht fuer ein anderes Segment,
+        das nur gleich anfaengt.
+        """
+        text = seg.to_edifact().strip()
+        if text.endswith(seg.delimiters.segment_terminator):
+            text = text[:-1]
+        self.suspicions.append(Suspicion(text=text, line=line, reason=reason))
+
+    # ------------------------------------------------------------------
+    # Feldbelegung nach Technischer Anlage 1 (§ 302 SGB V), Version 21/22
+    # ------------------------------------------------------------------
+
+    #: BSNR im ersten, LANR im zweiten Feld
+    _PRESCRIPTION_SEGMENTS = frozenset({"ZHE", "ZHI", "ZHK", "ZKT", "ZSP", "ZHH", "ZHB", "ZUV"})
+    #: Freitextfelder: Begruendung, Diagnosetext (ZHE siehe _free_text_fields)
+    _FREE_TEXT_FIELDS = {"TXT": (0,), "DIA": (1,)}
+    #: Eindeutige Kennungen einzelner Faelle
+    _CASE_ID_FIELDS = {
+        "SKZ": (0, "Genehmigungskennzeichen (SKZ)"),
+        "EVO": (0, "eVO-ID (EVO)"),
+        "UST": (0, "Steuernummer (UST)"),
+        "ZZL": (5, "Einsatz-ID (ZZL)"),
+    }
+    #: Abfahrts- und Zielort, bei Krankentransport oft die Patientenadresse
+    _ROUTE_FIELDS_FROM = {"KTL": 1, "EHB": 5}
+    _ENVELOPE_SEGMENTS = frozenset({"UNA", "UNB", "UNH", "UNT", "UNZ"})
+    #: Alles, wofuer eine Feldbelegung bekannt ist. Der Rest wird gemeldet.
+    _KNOWN_SEGMENTS = _ENVELOPE_SEGMENTS | _PRESCRIPTION_SEGMENTS | frozenset(
+        "FKT REC UST SKO GES NAM INV URI NAD IMG EVO DTM COM FTX BES TXT DIA SKZ MWS MEH "
+        "EHI EHE EHK EHH EKT EHB EHP EHA ENF SUT AHK ASK EMP ERS ESK ESH ESP ELP EGV HEL HEB HIL "
+        "ZUZ ZUH ZUK GZF KTL ZZL IBP".split()
+    )
+    #: Hier haben 9-stellige Nummern eine eigene Behandlung bzw. bleiben stehen.
+    _NO_NUMBER_SWEEP = _ENVELOPE_SEGMENTS | frozenset({"FKT", "REC", "INV", "URI", "NAD", "NAM", "COM", "FTX"})
+    #: Laut Spezifikation einzutragen, wenn auf der Verordnung keine Nummer steht.
+    _MISSING_NUMBER = "999999999"
+
+    @staticmethod
+    def _is_amount(value: str) -> bool:
+        return bool(re.fullmatch(r"-?\d{1,10}[.,]\d{0,2}|-?\d{1,6}", value.strip()))
+
+    def _is_spec_rec(self, seg: EdifactSegment) -> bool:
+        """REC+Sammelrechnung:Einzelrechnung+Datum+Art statt REC+IK+Rechnungsnummer+Datum."""
+        if seg.get_element(0, 0).strip() in self.practice_iks:
+            return False
+        return len(seg.elements[0]) > 1 or bool(re.fullmatch(r"\d{8}", seg.get_element(1, 0).strip())) if seg.elements else False
+
+    def _anonymize_invoice_group(self, seg: EdifactSegment, elem: int, source: str) -> None:
+        """Datenelementgruppe Sammel-Rechnungsnummer:Einzel-Rechnungsnummer."""
+        number = seg.get_element(elem, 0)
+        if number.strip():
+            seg.set_element(elem, self._get_or_create_mapping(
+                number, ReplacementCategory.INVOICE_NUMBER, f"Rechnungsnummer ({source})"), 0)
+        # Einzelnummern sind meist nur laufende Zaehler (0, 1, 2 ...)
+        self._anonymize_receipt(seg, elem, f"Einzel-Rechnungsnummer ({source})", comp=1, width=6)
+
+    def _anonymize_receipt(
+        self, seg: EdifactSegment, elem: int, description: str, comp: int = 0, width: int = 10
+    ) -> None:
+        """Belegnummer ersetzen, ohne die zulaessige Feldlaenge zu ueberschreiten.
+
+        Reine Zaehler bis vier Stellen bleiben: Sie sagen ausserhalb der Praxis
+        nichts aus, und als globale Ersetzung wuerden sie in der E-Mail
+        Jahreszahlen und Mengen treffen.
+        """
+        value = seg.get_element(elem, comp).strip()
+        if not value or re.fullmatch(r"\d{1,4}", value) or len(value) < 3:
+            return
+        if value not in self.detected_entities:
+            self._receipt_counter += 1
+        length = max(len(value), 5)
+        if len(value) <= width:
+            length = min(length, width)
+        pseudo = f"B{self._receipt_counter:0{length - 1}d}"
+        seg.set_element(elem, self._set_mapping(value, pseudo, ReplacementCategory.INVOICE_NUMBER, description), comp)
+
+    def _case_id(self, value: str, description: str) -> str:
+        v = value.strip()
+        if v and v not in self.detected_entities:
+            self._other_counter += 1
+        return self._set_mapping(v, f"KENNUNG{self._other_counter:04d}", ReplacementCategory.OTHER, description)
+
+    def _anonymize_slla_nad(self, seg: EdifactSegment, line: int) -> None:
+        """NAD+Nachname+Vorname+Geburtsdatum+Strasse+PLZ+Ort+Land."""
+        nachname, vorname, geburt, strasse, plz, ort = (seg.get_element(i, 0).strip() for i in range(6))
+        idx = self._patient_index(self._pending_kvnr, f"name:{nachname}|{vorname}|{geburt}")
+        self._pending_kvnr = None
+        self._patient_fields(seg, [0, 1] if vorname else [0], idx, "NAD")
+        if re.fullmatch(r"\d{8}", geburt):
+            seg.set_element(2, self._register_birthdate(geburt, "Geburtsdatum (CCYYMMDD)"), 0)
+        elif geburt:
+            seg.set_element(2, self._generic_pseudonym(geburt), 0)
+            self._report_segment(seg, line, "Geburtsdatum hat kein gültiges Format – ersetzt, bitte prüfen")
+        for i, value, pseudo, label in (
+            (3, strasse, f"Musterweg {10 + idx}", "Patient Strasse"),
+            (4, plz, f"{idx:05d}", "Patient PLZ"),
+            (5, ort, "Musterort", "Patient Ort"),
+        ):
+            if value:
+                seg.set_element(i, self._set_mapping(value, pseudo, ReplacementCategory.ADDRESS, label), 0)
+        for i in range(len(seg.elements)):
+            for c in range(1 if i < 6 else 0, len(seg.elements[i])):
+                value = seg.get_element(i, c).strip()
+                if value and not (i == 6 and re.fullmatch(r"[A-Z]{1,3}", value)):
+                    seg.set_element(i, self._generic_pseudonym(value), c)
+
+    def _anonymize_route(self, seg: EdifactSegment, start: int) -> None:
+        """Adressen am Inhalt erkennen -- die Positionen in EHB unterscheiden sich je Version."""
+        def is_text(i: int) -> bool:
+            return bool(re.search(r"[A-Za-zÄÖÜäöüß]{4,}|[A-Za-zÄÖÜäöüß].*\s", seg.get_element(i, 0)))
+
+        def is_country(i: int) -> bool:
+            return bool(re.fullmatch(r"[A-Z]{1,3}", seg.get_element(i, 0).strip()))
+
+        for i in range(start, len(seg.elements)):
+            value = seg.get_element(i, 0).strip()
+            if not value or is_country(i):
+                continue
+            if is_text(i):
+                pseudo, label = f"Musterstelle {i}", "Abfahrts-/Zielort"
+            elif re.fullmatch(r"\d{4,7}", value) and (
+                seg.tag == "KTL" or is_text(i + 1) or is_country(i + 1) or is_country(i - 1)
+                or (not seg.get_element(i + 1, 0).strip() and is_text(i + 2))
+            ):
+                pseudo, label = "00999", "PLZ Abfahrts-/Zielort"
+            else:
+                continue
+            seg.set_element(i, self._set_mapping(value, pseudo, ReplacementCategory.ADDRESS, label), 0)
+
+    def _sweep_numbers(self, seg: EdifactSegment) -> None:
+        """Uebrige 9-stellige Nummern: IK, LANR oder Beschaeftigtennummer.
+
+        Die Abrechnungspositionsnummer (bis 10 Stellen) steht immer direkt hinter
+        der Gruppe Abrechnungscode:Tarifkennzeichen und bleibt unangetastet.
+        """
+        if not any(re.fullmatch(r"\s*\d{9}\s*", raw) for elem in seg.elements for raw in elem):
+            return
+        own = {e.pseudonym for e in self.detected_entities.values()}
+        for i, elem in enumerate(seg.elements):
+            if i and seg.tag.startswith("E") and len(seg.elements[i - 1]) > 1:
+                continue  # Positionsnummer
+            for c, raw in enumerate(elem):
+                value = raw.strip()
+                if not re.fullmatch(r"\d{9}", value) or value in own or value == self._MISSING_NUMBER:
+                    continue
+                if value in self.kassen_iks:
+                    continue
+                if value in self.practice_iks:
+                    seg.set_element(i, self._id(value, ReplacementCategory.PRACTICE_IK, f"Praxis-IK ({seg.tag})"), c)
+                else:
+                    seg.set_element(i, self._generic_pseudonym(value), c)
+
+    def _anonymize_spec_fields(self, seg: EdifactSegment, line: int) -> None:
+        """Segmente, fuer die es ausser der Spezifikation keine Sonderlogik gibt."""
+        tag = seg.tag
+        if tag in self._PRESCRIPTION_SEGMENTS:
+            for i, cat, label in ((0, ReplacementCategory.DOCTOR_BSNR, "Betriebsstättennummer (BSNR in"),
+                                  (1, ReplacementCategory.DOCTOR_LANR, "Arztnummer (LANR in")):
+                value = seg.get_element(i, 0)
+                if value.strip() and value.strip() != self._MISSING_NUMBER:
+                    seg.set_element(i, self._id(value, cat, f"{label} {tag})"), 0)
+        if tag == "ZHB":  # Geburtsdatum des Kindes: Schluessel:Datum
+            birth = seg.get_element(2, 1).strip()
+            if re.fullmatch(r"\d{8}", birth):
+                seg.set_element(2, self._register_birthdate(birth, "Geburtsdatum des Kindes (ZHB)"), 1)
+        if tag == "URI":
+            ik = seg.get_element(0, 0).strip()
+            if ik:
+                self.practice_iks.add(ik)
+                seg.set_element(0, self._id(ik, ReplacementCategory.PRACTICE_IK, "Ursprüngliche Praxis-IK (URI)"), 0)
+            self._anonymize_invoice_group(seg, 1, "URI")
+            self._anonymize_receipt(seg, 3, "Ursprüngliche Belegnummer (URI)")
+        if tag == "IBP" and seg.get_element(4, 0).strip():
+            name = seg.get_element(4, 0)
+            seg.set_element(4, self._set_mapping(
+                name, "Musterberater", ReplacementCategory.CONTACT_PERSON, "Name des Beraters (IBP)"), 0)
+        if tag in self._CASE_ID_FIELDS:
+            i, label = self._CASE_ID_FIELDS[tag]
+            if seg.get_element(i, 0).strip():
+                seg.set_element(i, self._case_id(seg.get_element(i, 0), label), 0)
+        if tag in self._ROUTE_FIELDS_FROM:
+            self._anonymize_route(seg, self._ROUTE_FIELDS_FROM[tag])
+
+    def _free_text_fields(self, seg: EdifactSegment) -> Sequence[int]:
+        fields = self._FREE_TEXT_FIELDS.get(seg.tag, ())
+        if seg.tag == "DIA" and not re.fullmatch(r"[A-Za-z]\d.{0,8}", seg.get_element(0, 0).strip()):
+            fields = (0, *fields)  # Text statt ICD-Code im Schluesselfeld
+        if seg.tag == "ZHE":  # patientenindividuelle Leitsymptomatik, sonst nur Codes
+            fields = [i for i in range(5, len(seg.elements))
+                      if re.search(r"[A-Za-zÄÖÜäöüß]{3,}", seg.get_element(i, 0))]
+        return fields
+
+    def _anonymize_file_name(self, seg: EdifactSegment, sender: str, pseudo: str) -> None:
+        """Logischer Dateiname im UNB (SLnnnnnnS02) enthaelt Stellen 3-8 der Absender-IK."""
+        if len(sender) != 9 or len(pseudo) != 9:
+            return
+        for i in range(3, len(seg.elements)):
+            m = re.fullmatch(r"([A-Z]{2})(\d{6})([A-Z]\d{2})", seg.get_element(i, 0).strip())
+            if m and m.group(2) == sender[2:8]:
+                name = m.group(0)
+                seg.set_element(i, self._set_mapping(
+                    name, f"{m.group(1)}{pseudo[2:8]}{m.group(3)}",
+                    ReplacementCategory.PRACTICE_IK, "Logischer Dateiname (enthält Praxis-IK)"), 0)
 
     # ------------------------------------------------------------------
     # Hauptlauf
@@ -534,10 +755,21 @@ class EsolAnonymizer:
     def anonymize(self) -> Tuple[str, List[MappingEntry]]:
         """Run anonymization over all parsed segments."""
         last_patient_context = False
-        free_text: List[Tuple[EdifactSegment, int]] = []
+        free_text: List[Tuple[EdifactSegment, int, Optional[Sequence[int]], str]] = []
 
         for line, seg in enumerate(self.segments, start=1):
             tag = seg.tag
+            after_inv, self._after_inv = self._after_inv, tag == "INV" or (
+                self._after_inv and tag == "URI"
+            )
+
+            if tag not in self._KNOWN_SEGMENTS:
+                free_text.append((seg, line, None, f"Unbekanntes Segment ({tag}) – bitte vollständig prüfen"))
+                continue
+            text_fields = self._free_text_fields(seg)
+            if text_fields:
+                free_text.append((seg, line, text_fields, ""))
+            self._anonymize_spec_fields(seg, line)
 
             # 1. UNB Segment
             if tag == "UNB":
@@ -550,6 +782,7 @@ class EsolAnonymizer:
                         sender_ik, ReplacementCategory.PRACTICE_IK, "Praxis-IK (UNB Absender)"
                     )
                     seg.set_element(1, pseudo_ik, 0)
+                    self._anonymize_file_name(seg, sender_ik, pseudo_ik)
 
             # 2. FKT Segment
             elif tag == "FKT":
@@ -571,9 +804,12 @@ class EsolAnonymizer:
 
             # 2d. FTX Segment -- erst am Ende, wenn alle Namen der Datei bekannt sind
             elif tag == "FTX":
-                free_text.append((seg, line))
+                free_text.append((seg, line, None, ""))
 
             # 3. REC Segment
+            elif tag == "REC" and self._is_spec_rec(seg):
+                self._anonymize_invoice_group(seg, 0, "REC")
+
             elif tag == "REC":
                 ik_le = seg.get_element(0, 0)
                 if ik_le:
@@ -590,9 +826,14 @@ class EsolAnonymizer:
 
             # 4. INV Segment
             elif tag == "INV":
+                self._pending_kvnr = None
+                self._anonymize_receipt(seg, 3, "Belegnummer (INV)")
                 inv_val = seg.get_element(0, 0).strip()
+                # Versichertenstatus im zweiten Feld: dann ist das erste Feld laut
+                # Spezifikation die Versichertennummer, auch wenn sie fehlerhaft ist.
+                is_insured = bool(re.fullmatch(r"\d{5}", seg.get_element(1, 0).strip()))
                 if inv_val:
-                    if re.match(r"^[A-Za-z]\d{7,10}$", inv_val):
+                    if is_insured or re.match(r"^[A-Za-z]\d{7,10}$", inv_val):
                         idx = self._patient_index(inv_val)
                         pseudo_kvnr = self._get_or_create_mapping(
                             inv_val, ReplacementCategory.KVNR, "Versichertennummer (INV)", counter=idx
@@ -608,6 +849,14 @@ class EsolAnonymizer:
             # 5. NAD Segment: Name and Address
             elif tag == "NAD":
                 qual = seg.get_element(0, 0).strip()
+                birth_field = seg.get_element(2, 0).strip()
+                qualified = not birth_field and qual in (
+                    "FPR", "LE", "LBO", "VP", "IM", "VN", "PE", "ARZ", "BY", "KTR", "KK"
+                )
+                if qual and not qualified and (after_inv or re.fullmatch(r"\d{8}", birth_field)):
+                    self._anonymize_slla_nad(seg, line)
+                    last_patient_context = True
+                    continue
                 non_empty_indices = [
                     i for i in range(2, len(seg.elements)) if seg.get_element(i, 0).strip()
                 ]
@@ -674,20 +923,8 @@ class EsolAnonymizer:
                     last_patient_context = False
 
                 else:
-                    # SLLA:21 / § 302 Heilmittel without qualifier: NAD+Nachname+Vorname+Geburtsdatum
-                    nachname = seg.get_element(0, 0).strip()
-                    vorname = seg.get_element(1, 0).strip()
-                    geburtsdatum = seg.get_element(2, 0).strip()
-
-                    if nachname and vorname and re.match(r"^\d{8}$", geburtsdatum):
-                        idx = self._patient_index(self._pending_kvnr, f"name:{nachname}|{vorname}")
-                        self._pending_kvnr = None
-                        self._patient_fields(seg, [0, 1], idx, "NAD")
-                        seg.set_element(2, self._register_birthdate(geburtsdatum, "Geburtsdatum (CCYYMMDD)"), 0)
-                        last_patient_context = True
-                    else:
-                        last_patient_context = False
-                        self._anonymize_unknown_nad(seg, line)
+                    last_patient_context = False
+                    self._anonymize_unknown_nad(seg, line)
 
             # 6. DTM Segment (Date)
             elif tag == "DTM":
@@ -711,28 +948,21 @@ class EsolAnonymizer:
                         seg.set_element(1, pseudo_date, 0)
                 last_patient_context = False
 
-            # 7. BES Segment (Betriebsstätte / Arzt)
+            # 7. BES Segment: laut Spezifikation Betragssummen (bleiben exakt
+            #    erhalten), in aelteren Layouts Betriebsstaette und Arzt
             elif tag == "BES":
-                bsnr = seg.get_element(0, 0)
-                if bsnr.strip():
-                    seg.set_element(0, self._id(bsnr, ReplacementCategory.DOCTOR_BSNR, "Betriebsstättennummer (BSNR in BES)"), 0)
-                lanr = seg.get_element(1, 0)
-                if lanr.strip():
-                    seg.set_element(1, self._id(lanr, ReplacementCategory.DOCTOR_LANR, "Arztnummer (LANR in BES)"), 0)
-
-            # 7b. ZHE Segment (LANR und BSNR in SLLA:21)
-            elif tag == "ZHE":
-                lanr = seg.get_element(0, 0)
-                if lanr.strip():
-                    seg.set_element(0, self._id(lanr, ReplacementCategory.DOCTOR_LANR, "Arztnummer (LANR in ZHE)"), 0)
-                bsnr = seg.get_element(1, 0)
-                if bsnr.strip():
-                    seg.set_element(1, self._id(bsnr, ReplacementCategory.DOCTOR_BSNR, "Betriebsstaettennummer (BSNR in ZHE)"), 0)
+                for i, cat, label in (
+                    (0, ReplacementCategory.DOCTOR_BSNR, "Betriebsstättennummer (BSNR in BES)"),
+                    (1, ReplacementCategory.DOCTOR_LANR, "Arztnummer (LANR in BES)"),
+                ):
+                    value = seg.get_element(i, 0)
+                    if value.strip() and not self._is_amount(value):
+                        seg.set_element(i, self._id(value, cat, label), 0)
 
             # 8. EHE Segment (Rezept / Verordnungsnummer)
             elif tag == "EHE":
                 belegnr = seg.get_element(0, 0)
-                if belegnr and len(belegnr) >= 4:
+                if belegnr and len(belegnr) >= 4 and len(seg.elements[0]) == 1:
                     pseudo_ehe = self._get_or_create_mapping(
                         belegnr,
                         ReplacementCategory.INVOICE_NUMBER,
@@ -741,8 +971,13 @@ class EsolAnonymizer:
                     )
                     seg.set_element(0, pseudo_ehe, 0)
 
-        for seg, line in free_text:
-            self._anonymize_free_text(seg, line)
+            if tag not in self._NO_NUMBER_SWEEP:
+                self._sweep_numbers(seg)
+
+        for seg, line, fields, reason in free_text:
+            if fields is None and reason:
+                self._sweep_numbers(seg)
+            self._anonymize_free_text(seg, line, fields, reason)
 
         anonymized_text = serialize_segments(self.segments)
         return anonymized_text, [e for e in self.detected_entities.values()]
