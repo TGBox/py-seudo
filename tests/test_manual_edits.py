@@ -272,15 +272,15 @@ def test_mapping_added_refreshes_english_report(qapp):
     """Eine nachtraegliche Ersetzung muss auch im englischen Report ankommen."""
     window = MainWindow()
     window.email_box.set_direct_text(
-        "mail.txt", "Sehr geehrte Damen und Herren,\nAnschrift Ringweg 3, 50667 Koeln\n"
+        "mail.txt", "Sehr geehrte Damen und Herren,\nAnschrift Haus Sonnenblick, 50667 Koeln\n"
     )
     window._run_anonymization()
-    assert "Ringweg 3" in window.english_tab.get_report_text()
+    assert "Haus Sonnenblick" in window.english_tab.get_report_text()
 
     window._on_mapping_added(
-        MappingEntry("Ringweg 3", "Musterweg 1", ReplacementCategory.ADDRESS, is_manual=True)
+        MappingEntry("Haus Sonnenblick", "Musterweg 1", ReplacementCategory.ADDRESS, is_manual=True)
     )
-    assert "Ringweg 3" not in window.english_tab.get_report_text()
+    assert "Haus Sonnenblick" not in window.english_tab.get_report_text()
     assert "Musterweg 1" in window.english_tab.get_report_text()
 
 

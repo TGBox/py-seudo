@@ -20,11 +20,21 @@ from datetime import date
 from typing import Iterable, List, Set
 
 from py_seudo.models import AnonymizationResult, MappingEntry, Suspicion
+from py_seudo.patterns import (
+    IBAN_PLACEHOLDER,
+    IBAN_RE,
+    KVNR_LOOSE_RE,
+    compact,
+    find_streets,
+    find_variants,
+)
 
 # Kuerzere Originale (z. B. "Max", "DE") wuerden ueberall Treffer erzeugen.
 _MIN_ORIGINAL_LEN = 4
 
-_KVNR_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]\d{9}(?![A-Za-z0-9])")
+#: Laut Spezifikation der Ersatzwert, wenn LANR/BSNR auf der Verordnung fehlen.
+_MISSING_NUMBER = "999999999"
+
 _LONG_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.,])\d{8,10}(?![A-Za-z0-9_]|[.,]\d)")
 _BIRTHDATE_RE = re.compile(
     r"(?:\bgeb\.?|\bgeboren(?:\s+am)?|\bGeburtsdatum|\bGeb\.-?Dat(?:um|\.)?|\bDOB|\bdate of birth)"
@@ -37,7 +47,7 @@ _PHONE_RE = re.compile(
     r"((?:\+|00)?\d[\d\s/()-]{5,}\d)",
     re.IGNORECASE,
 )
-_PLZ_ORT_RE = re.compile(r"(?<!\d)(\d{5})\s+([A-ZÄÖÜ][a-zäöüß]+(?:[\s-][A-ZÄÖÜ][a-zäöüß]+)?)")
+_PLZ_ORT_RE = re.compile(r"(?<!\d)(\d{5})(?:\s+|\+)([A-ZÄÖÜ][a-zäöüß]+(?:[\s-][A-ZÄÖÜ][a-zäöüß]+)?)")
 
 _PLACEHOLDER_TLDS = (".invalid", ".example", ".test", ".localhost")
 _PLACEHOLDER_DOMAINS = {"example.com", "example.org", "example.net"}
@@ -85,9 +95,19 @@ def _surviving_originals(
         # Ist das Original zugleich Pseudonym einer anderen Entitaet, laesst
         # sich im Output nicht unterscheiden, was gemeint ist. Das ist ein
         # Konflikt, aber kein Beleg fuer ein Leck -- er wird gesondert gemeldet.
-        rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(original) + r"(?![A-Za-z0-9_])")
-        hit = rx.search(text)
+        hit = None
+        if original in text:
+            rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(original) + r"(?![A-Za-z0-9_])")
+            hit = rx.search(text)
         if not hit:
+            # "MÜLLER" oder "mueller" bei bekanntem "Müller"
+            for start, end in find_variants(text, m):
+                variant = text[start:end]
+                if variant not in pseudonyms:
+                    found.append(Suspicion(
+                        variant, _line_of(text, start),
+                        f"Andere Schreibweise eines ersetzten Werts ({section})",
+                    ))
             continue
         if original in pseudonyms:
             reason = "Original ist zugleich Pseudonym einer anderen Angabe – nicht eindeutig"
@@ -113,12 +133,20 @@ def verify_text(
         if value and value not in allowed:
             found.append(Suspicion(value, _line_of(text, pos), f"{label} ({section})"))
 
-    for hit in _KVNR_RE.finditer(text):
-        add(hit.group(0), hit.start(), "Mögliche Versichertennummer")
+    for hit in KVNR_LOOSE_RE.finditer(text):
+        if compact(hit.group(0)) not in allowed:
+            add(hit.group(0), hit.start(), "Mögliche Versichertennummer")
+
+    for hit in IBAN_RE.finditer(text):
+        if compact(hit.group(0)) != IBAN_PLACEHOLDER:
+            add(hit.group(0), hit.start(), "Mögliche IBAN")
+
+    for start, end in find_streets(text):
+        add(text[start:end], start, "Mögliche Straße mit Hausnummer")
 
     for hit in _LONG_NUMBER_RE.finditer(text):
         digits = hit.group(0)
-        if not _is_yyyymmdd(digits):
+        if not _is_yyyymmdd(digits) and digits != _MISSING_NUMBER:
             add(digits, hit.start(), "Mögliche IK/LANR/BSNR oder Belegnummer")
 
     for hit in _BIRTHDATE_RE.finditer(text):
