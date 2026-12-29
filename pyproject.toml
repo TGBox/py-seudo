@@ -24,6 +24,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/py_seudo"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"assets/py-seudo.ico" = "py_seudo/assets/py-seudo.ico"
+
 [dependency-groups]
 dev = [
     "pyinstaller>=6.5.0",

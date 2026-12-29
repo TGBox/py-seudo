@@ -1,11 +1,12 @@
 """Main Application Window for py-seudo with Light/Dark mode, drag & drop, and tabs."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -41,6 +42,29 @@ from py_seudo.samples import (
     SAMPLE_ESOL,
     SAMPLE_ESOL_WITH_ERRORS,
 )
+
+
+def app_icon_path() -> Optional[Path]:
+    """Return the first existing path to py-seudo.ico (frozen, wheel, source, cwd)."""
+    candidates: list[Path] = []
+    if meipass := getattr(sys, "_MEIPASS", None):
+        candidates.append(Path(meipass) / "assets" / "py-seudo.ico")
+    here = Path(__file__).resolve()
+    candidates.append(here.parents[1] / "assets" / "py-seudo.ico")
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "assets" / "py-seudo.ico")
+    candidates.append(Path.cwd() / "assets" / "py-seudo.ico")
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_app_icon() -> QIcon:
+    """Load the application QIcon, or return a null QIcon if unavailable."""
+    icon_path = app_icon_path()
+    return QIcon(str(icon_path)) if icon_path is not None else QIcon()
 
 
 class FileDropBox(QGroupBox):
@@ -157,6 +181,9 @@ class MainWindow(QMainWindow):
         self._refresh_timer.timeout.connect(self.refresh_after_change)
 
         self.setWindowTitle("py-seudo – DSGVO-Abrechnungsanonymisierung (§ 302 SGB V)")
+        icon = load_app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
         self.resize(1200, 800)
 
         self._init_ui()

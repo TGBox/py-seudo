@@ -5,7 +5,7 @@ a = Analysis(
     ['C:/Users/droesch/Documents/Programmiertes/py-seudo/src/py_seudo/main.py'],
     pathex=['C:/Users/droesch/Documents/Programmiertes/py-seudo/src'],
     binaries=[],
-    datas=[],
+    datas=[('C:/Users/droesch/Documents/Programmiertes/py-seudo/assets/py-seudo.ico', 'assets')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -35,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='assets/py-seudo.ico',
+    icon=['C:/Users/droesch/Documents/Programmiertes/py-seudo/assets/py-seudo.ico'],
 )

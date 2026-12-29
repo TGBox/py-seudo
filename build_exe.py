@@ -51,6 +51,7 @@ def build():
         "unittest",
     ]
 
+    icon_path = root_dir / "assets" / "py-seudo.ico"
     pyinstaller_args = [
         str(entry_point),
         "--name=py-seudo",
@@ -61,7 +62,8 @@ def build():
         f"--workpath={build_dir}",
         f"--paths={src_dir}",
         "--noconfirm",
-        "--icon=./assets/py-seudo.ico"
+        f"--icon={icon_path}",
+        f"--add-data={icon_path}{os.pathsep}assets",
     ]
 
     for mod in excluded_modules:
