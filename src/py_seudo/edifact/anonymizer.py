@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import date
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from py_seudo.edifact.tokenizer import EdifactParser, EdifactSegment, serialize_segments
-from py_seudo.models import MappingEntry, ReplacementCategory, Suspicion
+from py_seudo.models import CaseState, MappingEntry, ReplacementCategory, Suspicion
 from py_seudo.validators import (
     generate_mirrored_ik,
     generate_mirrored_kvnr,
@@ -27,6 +28,7 @@ class EsolAnonymizer:
         raw_edifact: str,
         specified_practice_ik: Optional[str] = None,
         known_defects: Optional[Dict[str, Dict[str, str]]] = None,
+        prior: Optional[CaseState] = None,
     ):
         self.raw_edifact = raw_edifact
         self.specified_practice_ik = specified_practice_ik
@@ -56,6 +58,9 @@ class EsolAnonymizer:
         # damit derselbe Patient ueberall dieselben Pseudonyme bekommt.
         self._patient_ids: Dict[str, int] = {}
         self._patient_seq = 0
+        self._kvnr_taken: Set[str] = set()
+        if prior is not None:
+            self._load_prior(prior)
         self._pending_kvnr: Optional[str] = None  # INV-KVNR fuer das folgende NAD (SLLA)
 
         # Bezugsdatum der Datei (UNB) -- trennt Geburts- von Leistungsdaten.
@@ -63,6 +68,56 @@ class EsolAnonymizer:
 
         # Pre-pass to discover practice and kassen IKs
         self._discover_institutions()
+
+    _COUNTERS = ("patient_seq", "patient", "doctor", "practice", "invoice", "recipe",
+                 "lanr", "bsnr", "other", "receipt")
+
+    def _counter_attr(self, name: str) -> str:
+        return "_patient_seq" if name == "patient_seq" else f"_{name}_counter"
+
+    def _load_prior(self, prior: CaseState) -> None:
+        """Pseudonyme und Zaehler aus der Fallakte uebernehmen."""
+        for m in prior.mappings:
+            self.detected_entities[m.original] = replace(m, count=0)
+        self.practice_iks |= set(prior.practice_iks)
+        self.kassen_iks |= set(prior.kassen_iks)
+        self._patient_ids = dict(prior.patient_ids)
+        for name in self._COUNTERS:
+            setattr(self, self._counter_attr(name), int(prior.counters.get(name, 0)))
+        # Die E-Mail vergibt eigene Nummern oberhalb der Zaehler. Neue Patienten
+        # und Aerzte muessen darueber beginnen, sonst teilen sich zwei Personen eine.
+        highest = 0
+        for m in prior.mappings:
+            for hit in re.finditer(r"_(\d+)\b", m.pseudonym):
+                highest = max(highest, int(hit.group(1)))
+            if m.category == ReplacementCategory.KVNR:
+                self._kvnr_taken.add(m.pseudonym)
+            if m.category == ReplacementCategory.KVNR and re.fullmatch(r"X\d{9}", m.pseudonym):
+                highest = max(highest, int(m.pseudonym[1:9]) + 1)
+        self._patient_seq = max(self._patient_seq, highest)
+        self._doctor_counter = max(self._doctor_counter, highest)
+
+    def counters(self) -> Dict[str, int]:
+        return {name: getattr(self, self._counter_attr(name)) for name in self._COUNTERS}
+
+    @property
+    def patient_ids(self) -> Dict[str, int]:
+        return dict(self._patient_ids)
+
+    def _apply_manual_entries(self) -> None:
+        """Von Hand angelegte Ersetzungen aus der Fallakte auch hier anwenden."""
+        manual = [e for e in self.detected_entities.values()
+                  if e.is_manual and not e.count and len(e.original) >= 2 and e.original != e.pseudonym]
+        for entry in sorted(manual, key=lambda e: -len(e.original)):
+            rx = re.compile(rf"(?<!\w){re.escape(entry.original)}(?!\w)")
+            for seg in self.segments:
+                if seg.tag in ("UNA", "UNH", "UNT", "UNZ"):
+                    continue
+                for elem in seg.elements:
+                    for c, value in enumerate(elem):
+                        if entry.original in value:
+                            elem[c], n = rx.subn(lambda _m: entry.pseudonym, value)
+                            entry.count += n
 
     def _discover_institutions(self) -> None:
         """Scan segments to reliably distinguish Practice-IK from Krankenkassen-IK."""
@@ -211,12 +266,17 @@ class EsolAnonymizer:
         elif category == ReplacementCategory.KVNR:
             if counter is None:
                 counter = self._new_patient_index()
-            return generate_mirrored_kvnr(
-                orig,
-                counter,
-                force_error=f_err,
-                diagnostic_override=diag_ovr,
-            )
+            for _ in range(3):
+                made = generate_mirrored_kvnr(
+                    orig, counter, force_error=f_err, diagnostic_override=diag_ovr
+                )
+                if made[0] not in self._kvnr_taken:
+                    break
+                # Schon an eine andere Nummer vergeben (korrigierte KVNR, Person
+                # aus der E-Mail) -- zwei Nummern duerfen nicht verschmelzen.
+                counter = self._new_patient_index()
+            self._kvnr_taken.add(made[0])
+            return made
 
         elif category == ReplacementCategory.INVOICE_NUMBER:
             if prefix_default == "BELEG" or orig.startswith("BELEG"):
@@ -329,11 +389,25 @@ class EsolAnonymizer:
         """Stabile Nummer pro Patient (ueber KVNR oder Name)."""
         idx = next((self._patient_ids[k] for k in keys if k and k in self._patient_ids), None)
         if idx is None:
+            idx = self._index_from_name(keys)
+        if idx is None:
             idx = self._new_patient_index()
         for k in keys:
             if k:
                 self._patient_ids.setdefault(k, idx)
         return idx
+
+    def _index_from_name(self, keys: Sequence[Optional[str]]) -> Optional[int]:
+        """Nummer einer Person, die bisher nur aus einer E-Mail des Falls bekannt ist."""
+        for key in keys:
+            if not key or not key.startswith("name:"):
+                continue
+            nachname, vorname, *_ = key[5:].split("|") + [""]
+            entry = self.detected_entities.get(f"{vorname} {nachname}")
+            m = re.search(r"Mustermann_(\d+)\b", entry.pseudonym) if entry and vorname else None
+            if m:
+                return int(m.group(1))
+        return None
 
     def _set_mapping(
         self, original: str, pseudonym: str, category: ReplacementCategory, description: str
@@ -979,5 +1053,6 @@ class EsolAnonymizer:
                 self._sweep_numbers(seg)
             self._anonymize_free_text(seg, line, fields, reason)
 
+        self._apply_manual_entries()
         anonymized_text = serialize_segments(self.segments)
         return anonymized_text, [e for e in self.detected_entities.values()]

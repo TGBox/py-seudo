@@ -1,12 +1,16 @@
 """Headless tests for PySide6 GUI components."""
+import ctypes
 import os
+import sys
+from types import SimpleNamespace
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from py_seudo.gui.app import MainWindow
+from py_seudo.gui.app import MainWindow, app_icon_path, load_app_icon
 from py_seudo.gui.diff_widget import DiffWidget
 from py_seudo.gui.mapping_widget import MappingWidget
 from py_seudo.engine import PseudoEngine
+from py_seudo.main import _set_windows_app_id
 from py_seudo.samples import SAMPLE_EMAIL, SAMPLE_ESOL
 
 
@@ -104,3 +108,60 @@ def test_diff_widget_copy(qapp):
     clipboard = QApplication.clipboard()
     if clipboard:
         assert clipboard.text() == "Line 1\nLine 2 Modified"
+
+
+def test_app_icon_discovery_and_window_icon(qapp):
+    icon_path = app_icon_path()
+    assert icon_path is not None
+    assert icon_path.is_file()
+    assert icon_path.name == "py-seudo.ico"
+
+    icon = load_app_icon()
+    assert icon.isNull() is False
+
+    window = MainWindow()
+    assert window.windowIcon().isNull() is False
+
+
+def test_app_icon_path_prefers_meipass(monkeypatch, tmp_path):
+    meipass_icon = tmp_path / "assets" / "py-seudo.ico"
+    meipass_icon.parent.mkdir(parents=True)
+    meipass_icon.write_bytes(b"ico")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+
+    assert app_icon_path() == meipass_icon
+
+
+def test_set_windows_app_id(monkeypatch):
+    calls: list[str] = []
+
+    def fake_set(app_id: str) -> None:
+        calls.append(app_id)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(
+            shell32=SimpleNamespace(SetCurrentProcessExplicitAppUserModelID=fake_set)
+        ),
+        raising=False,
+    )
+
+    _set_windows_app_id()
+    assert calls == ["py-seudo.py-seudo"]
+
+    def failing_set(app_id: str) -> None:
+        raise OSError("boom")
+
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(
+            shell32=SimpleNamespace(SetCurrentProcessExplicitAppUserModelID=failing_set)
+        ),
+        raising=False,
+    )
+
+    _set_windows_app_id()
+

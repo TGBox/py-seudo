@@ -187,12 +187,26 @@ def _dedupe(items: Iterable[Suspicion]) -> List[Suspicion]:
     return out
 
 
+def _order_leftovers(result: AnonymizationResult) -> List[Suspicion]:
+    """Im Festsatz grenzen Felder ohne Trennzeichen aneinander -- ohne Wortgrenzen suchen."""
+    pseudonyms = {m.pseudonym for m in result.mappings}
+    return [
+        Suspicion(m.original, 1, "Original wurde nicht vollständig ersetzt (Auftragsdatei)")
+        for m in result.mappings
+        if len(m.original) >= 6 and m.original != m.pseudonym and m.original not in pseudonyms
+        and result.anonymized_order and m.original in result.anonymized_order
+        and m.original not in result.kassen_iks
+    ]
+
+
 def verify_result(result: AnonymizationResult) -> List[Suspicion]:
     """Prueft alles, was exportiert oder versendet werden kann."""
     allowed = _allowed_tokens(result)
     found: List[Suspicion] = []
     found += verify_text(result.anonymized_esol, result, "ESOL", allowed)
     found += verify_text(result.anonymized_email, result, "E-Mail", allowed)
+    found += verify_text(result.anonymized_order, result, "Auftragsdatei", allowed)
+    found += _order_leftovers(result)
     found += verify_text(result.english_report, result, "Englischer Report", allowed)
     return _dedupe(found)
 
@@ -200,7 +214,8 @@ def verify_result(result: AnonymizationResult) -> List[Suspicion]:
 def _present_in_output(text: str, result: AnonymizationResult) -> bool:
     return any(
         text in part
-        for part in (result.anonymized_esol, result.anonymized_email, result.english_report)
+        for part in (result.anonymized_esol, result.anonymized_order, result.anonymized_email,
+                     result.english_report)
         if part
     )
 

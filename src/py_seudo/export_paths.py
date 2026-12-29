@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path, PureWindowsPath
-from typing import Dict, Optional
+from typing import Dict, List, Optional
+
+from py_seudo.models import AnonymizationResult
 
 _SAFE_STEM = re.compile(r"^(?:[A-Za-z]{2,8}[_-]?)?\d{1,10}$")
 _SAFE_SUFFIX = re.compile(r"^\.[A-Za-z0-9]{1,5}$")
@@ -32,14 +34,42 @@ def output_names(esol_path: Optional[Path], email_path: Optional[Path]) -> Dict[
     esol_stem = safe_stem(esol_path, "abrechnung")
     esol_suffix = esol_path.suffix if esol_path is not None and _SAFE_SUFFIX.fullmatch(esol_path.suffix) else ""
     email_suffix = email_path.suffix.lower() if email_path is not None else ".eml"
+    if email_suffix == ".pdf":  # daraus wird reiner Text
+        email_suffix = ".txt"
     if email_suffix not in (".eml", ".txt"):
         email_suffix = ".eml"
     report_stem = esol_stem if esol_path is not None else safe_stem(email_path, "abrechnung")
     return {
         "esol": f"{esol_stem}_anonymisiert{esol_suffix}",
+        "order": f"{esol_stem}_anonymisiert.auf",
         "email": f"rueckmeldung_anonymisiert{email_suffix}",
         "report": f"{report_stem}_anonymisiert_summary_and_email_en.txt",
     }
+
+
+def planned_outputs(result: AnonymizationResult, dest: Path, names: Dict[str, str]) -> Dict[Path, str]:
+    """Zielpfad -> Inhalt fuer alles, was exportiert wird."""
+    texts = {
+        "esol": result.anonymized_esol,
+        "order": result.anonymized_order,
+        "email": result.anonymized_email,
+        "report": result.english_report,
+    }
+    return {dest / names[key]: text for key, text in texts.items() if text and text.strip()}
+
+
+def write_outputs(result: AnonymizationResult, dest: Path, names: Dict[str, str]) -> List[Path]:
+    """Schreibt die anonymisierten Dateien. Die Freigabe prueft der Aufrufer."""
+    written: List[Path] = []
+    for path, text in planned_outputs(result, dest, names).items():
+        encoding = "latin-1" if path.name in (names["esol"], names["order"]) else "utf-8"
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            encoding = "utf-8"
+        path.write_text(text, encoding=encoding)
+        written.append(path)
+    return written
 
 
 def is_synced_location(path: Path) -> bool:

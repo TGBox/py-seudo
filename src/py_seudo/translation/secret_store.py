@@ -25,7 +25,7 @@ def is_secure() -> bool:
     return sys.platform == "win32"
 
 
-def _dpapi(data: bytes, protect: bool) -> bytes:  # pragma: no cover - nur Windows
+def _dpapi(data: bytes, protect: bool, entropy_bytes: bytes = _ENTROPY) -> bytes:  # pragma: no cover - nur Windows
     import ctypes
     from ctypes import wintypes
 
@@ -42,7 +42,7 @@ def _dpapi(data: bytes, protect: bool) -> bytes:  # pragma: no cover - nur Windo
     kernel32.LocalFree.restype = ctypes.c_void_p
 
     blob_in, _keep_in = blob(data)
-    entropy, _keep_entropy = blob(_ENTROPY)
+    entropy, _keep_entropy = blob(entropy_bytes)
     blob_out = DATA_BLOB()
     CRYPTPROTECT_UI_FORBIDDEN = 0x01
 

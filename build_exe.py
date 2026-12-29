@@ -51,6 +51,7 @@ def build():
         "unittest",
     ]
 
+    icon_path = root_dir / "assets" / "py-seudo.ico"
     pyinstaller_args = [
         str(entry_point),
         "--name=py-seudo",
@@ -61,7 +62,8 @@ def build():
         f"--workpath={build_dir}",
         f"--paths={src_dir}",
         "--noconfirm",
-        "--icon=./assets/py-seudo.ico"
+        f"--icon={icon_path}",
+        f"--add-data={icon_path}{os.pathsep}assets",
     ]
 
     for mod in excluded_modules:
@@ -82,5 +84,35 @@ def build():
         sys.exit(1)
 
 
+def build_cli():
+    """Kommandozeile als eigene, kleine Datei: Die GUI-exe hat kein Konsolenfenster."""
+    root_dir = Path(__file__).resolve().parent
+    src_dir = root_dir / "src"
+    dist_dir = root_dir / "dist"
+    args = [
+        str(src_dir / "py_seudo" / "cli.py"),
+        "--name=py-seudo-cli",
+        "--console",
+        "--onefile",
+        "--clean",
+        f"--distpath={dist_dir}",
+        f"--workpath={root_dir / 'build'}",
+        f"--specpath={root_dir / 'build'}",
+        f"--paths={src_dir}",
+        "--noconfirm",
+        f"--icon={root_dir / 'assets' / 'py-seudo.ico'}",
+    ]
+    for mod in ("PySide6", "shiboken6", "tkinter", "unittest"):
+        args.append(f"--exclude-module={mod}")
+    PyInstaller.__main__.run(args)
+
+    exe_path = dist_dir / ("py-seudo-cli.exe" if sys.platform == "win32" else "py-seudo-cli")
+    if not exe_path.exists():
+        print("ERROR: Command line executable was not found after build!")
+        sys.exit(1)
+    print(f"SUCCESS: {exe_path} ({exe_path.stat().st_size / (1024 * 1024):.1f} MB)")
+
+
 if __name__ == "__main__":
     build()
+    build_cli()

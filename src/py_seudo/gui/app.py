@@ -1,13 +1,14 @@
 """Main Application Window for py-seudo with Light/Dark mode, drag & drop, and tabs."""
 from __future__ import annotations
-from py_seudo.models import MappingEntry
 
+import sys
 from pathlib import Path
-from typing import Optional
+from typing import Callable, List, Optional
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -22,13 +23,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from py_seudo import casefile
+from py_seudo.batch import BatchCase
 from py_seudo.engine import PseudoEngine
-from py_seudo.export_paths import output_names
+from py_seudo.export_paths import output_names, planned_outputs, write_outputs
+from py_seudo.gui.batch_dialog import BatchDialog
 from py_seudo.gui.diff_widget import DiffWidget
 from py_seudo.gui.english_tab import EnglishTabWidget
 from py_seudo.gui.mapping_widget import MappingWidget
+from py_seudo.gui.reverse_tab import ReverseTabWidget
 from py_seudo.gui.theme import DARK_THEME, LIGHT_THEME
-from py_seudo.models import AnonymizationResult
+from py_seudo.loaders import KIND_ORDER, LoadedFile, UnreadableInput, read_input
+from py_seudo.models import AnonymizationResult, CaseState, MappingEntry
 from py_seudo.verify import recheck
 from py_seudo.samples import (
     SAMPLE_EMAIL,
@@ -36,6 +42,29 @@ from py_seudo.samples import (
     SAMPLE_ESOL,
     SAMPLE_ESOL_WITH_ERRORS,
 )
+
+
+def app_icon_path() -> Optional[Path]:
+    """Return the first existing path to py-seudo.ico (frozen, wheel, source, cwd)."""
+    candidates: list[Path] = []
+    if meipass := getattr(sys, "_MEIPASS", None):
+        candidates.append(Path(meipass) / "assets" / "py-seudo.ico")
+    here = Path(__file__).resolve()
+    candidates.append(here.parents[1] / "assets" / "py-seudo.ico")
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "assets" / "py-seudo.ico")
+    candidates.append(Path.cwd() / "assets" / "py-seudo.ico")
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_app_icon() -> QIcon:
+    """Load the application QIcon, or return a null QIcon if unavailable."""
+    icon_path = app_icon_path()
+    return QIcon(str(icon_path)) if icon_path is not None else QIcon()
 
 
 class FileDropBox(QGroupBox):
@@ -46,6 +75,8 @@ class FileDropBox(QGroupBox):
         self.file_filters = file_filters
         self.file_path: Optional[Path] = None
         self.file_content: str = ""
+        #: Leitet eine Datei, die ins falsche Feld gezogen wurde, in das richtige.
+        self.router: Optional[Callable[["FileDropBox", LoadedFile], bool]] = None
         self.setAcceptDrops(True)
         self._init_ui()
 
@@ -80,26 +111,10 @@ class FileDropBox(QGroupBox):
 
     def load_file(self, path: Path) -> None:
         try:
-            raw = path.read_bytes()
-            # Binaerdateien (z. B. Outlook-.msg) gar nicht erst laden: kein
-            # Erkenner greift darin, die Datei liefe unveraendert durch.
-            if raw.startswith(b"\xd0\xcf\x11\xe0") or b"\x00" in raw[:65536]:
-                QMessageBox.warning(
-                    self,
-                    "Datei nicht unterstützt",
-                    f"„{path.name}“ ist eine Binärdatei (z. B. Outlook-.msg) und kann nicht "
-                    "sicher anonymisiert werden.\n\n"
-                    "Outlook-Nachrichten bitte über „Speichern unter“ als „Nur Text“ (.txt) "
-                    "oder als .eml speichern.",
-                )
+            loaded = read_input(path)
+            if self.router is not None and self.router(self, loaded):
                 return
-            # Attempt utf-8 first, fallback to latin-1 (common in older German EDIFACT exports)
-            try:
-                content = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                content = raw.decode("latin-1")
-            # Wie read_text(): Zeilenenden vereinheitlichen
-            content = content.replace("\r\n", "\n").replace("\r", "\n")
+            content = loaded.text
 
             self.file_path = path
             self.file_content = content
@@ -108,6 +123,8 @@ class FileDropBox(QGroupBox):
             self.path_label.style().unpolish(self.path_label)
             self.path_label.style().polish(self.path_label)
             self.clear_btn.setEnabled(True)
+        except UnreadableInput as e:
+            QMessageBox.warning(self, "Datei nicht unterstützt", str(e))
         except Exception as e:
             QMessageBox.critical(self, "Fehler beim Lesen", f"Konnte Datei nicht öffnen:\n{e}")
 
@@ -150,6 +167,12 @@ class MainWindow(QMainWindow):
         self.engine = PseudoEngine()
         self.current_result: Optional[AnonymizationResult] = None
 
+        # Geoeffnete Fallakte. case_state ist der gespeicherte Stand und damit der
+        # Ausgangspunkt fuer jeden Lauf -- mehrfaches Anonymisieren zaehlt nicht weiter.
+        self.case_path: Optional[Path] = None
+        self.case_state: Optional[CaseState] = None
+        self._case_dirty = False
+
         # Nach manuellen Aenderungen Report und Pruefung nicht bei jedem
         # Tastendruck neu rechnen, sondern kurz nach der letzten Eingabe.
         self._refresh_timer = QTimer(self)
@@ -158,6 +181,9 @@ class MainWindow(QMainWindow):
         self._refresh_timer.timeout.connect(self.refresh_after_change)
 
         self.setWindowTitle("py-seudo – DSGVO-Abrechnungsanonymisierung (§ 302 SGB V)")
+        icon = load_app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
         self.resize(1200, 800)
 
         self._init_ui()
@@ -220,12 +246,41 @@ class MainWindow(QMainWindow):
         )
         self.email_box = FileDropBox(
             "2. Rückmeldungsemail der Kasse",
-            "E-Mail-Dateien (*.eml *.txt);;Alle Dateien (*.*)",
+            "Rückmeldungen (*.eml *.msg *.txt *.pdf);;Alle Dateien (*.*)",
         )
+        self.order_box = FileDropBox(
+            "3. Auftragsdatei (optional)",
+            "Alle Dateien (*);;Auftragsdateien (*.auf)",
+        )
+        for drop_box in (self.esol_box, self.email_box, self.order_box):
+            drop_box.router = self._route_file
 
         file_row.addWidget(self.esol_box, 1)
         file_row.addWidget(self.email_box, 1)
         main_layout.addLayout(file_row)
+
+        # Zweite Zeile: Auftragsdatei und Fallakte (Zuordnungen fuer
+        # Korrekturlieferung und Rueckuebersetzung)
+        case_box = QGroupBox("4. Fallakte (optional)")
+        case_row = QHBoxLayout(case_box)
+        case_row.setContentsMargins(12, 14, 12, 10)
+        case_row.setSpacing(8)
+        self.case_label = QLabel()
+        case_row.addWidget(self.case_label, 1)
+        self.open_case_btn = QPushButton("📂 Fallakte öffnen...")
+        self.open_case_btn.setToolTip("Gespeicherte Zuordnungen laden: gleiche Pseudonyme für eine Korrekturlieferung")
+        self.open_case_btn.clicked.connect(self._open_case)
+        case_row.addWidget(self.open_case_btn)
+        self.save_case_btn = QPushButton("🔐 Fallakte speichern...")
+        self.save_case_btn.setToolTip("Zuordnungen verschlüsselt speichern, nur mit diesem Windows-Konto lesbar")
+        self.save_case_btn.clicked.connect(self._save_case)
+        case_row.addWidget(self.save_case_btn)
+
+        second_row = QHBoxLayout()
+        second_row.setSpacing(12)
+        second_row.addWidget(self.order_box, 1)
+        second_row.addWidget(case_box, 1)
+        main_layout.addLayout(second_row)
 
         # 3. Action and Options Bar
         action_bar = QHBoxLayout()
@@ -248,6 +303,11 @@ class MainWindow(QMainWindow):
         self.anonymize_btn.setObjectName("PrimaryButton")
         self.anonymize_btn.clicked.connect(self._run_anonymization)
         action_bar.addWidget(self.anonymize_btn)
+
+        self.batch_btn = QPushButton("🗂️ Stapel...")
+        self.batch_btn.setToolTip("Alle Fälle eines Ordners in einem Lauf anonymisieren")
+        self.batch_btn.clicked.connect(self._open_batch)
+        action_bar.addWidget(self.batch_btn)
 
         action_bar.addStretch()
 
@@ -283,19 +343,31 @@ class MainWindow(QMainWindow):
         self.english_tab.report_edited.connect(self._on_english_report_edited)
         self.tabs.addTab(self.english_tab, "🇬🇧 Englisch (Summary & E-Mail)")
 
+        # Tab 5: Auftragsdatei -- erscheint nur, wenn eine geladen ist
+        self.order_diff = DiffWidget("Auftragsdatei")
+        self.order_diff.text_edited.connect(self._on_order_text_edited)
+        self.tabs.addTab(self.order_diff, "📋 Auftragsdatei")
+        self.tabs.setTabVisible(self.tabs.indexOf(self.order_diff), False)
+
+        # Tab 6: Rueckuebersetzung
+        self.reverse_tab = ReverseTabWidget()
+        self.reverse_tab.mapping_source = self._current_mappings
+        self.tabs.addTab(self.reverse_tab, "↩️ Rückübersetzung")
+
         # Connect text_edited signals from diff previews
         self.esol_diff.text_edited.connect(self._on_esol_text_edited)
         self.email_diff.text_edited.connect(self._on_email_text_edited)
 
         main_layout.addWidget(self.tabs, 1)
 
-        for widget in (self.esol_diff, self.email_diff, self.english_tab):
+        for widget in (self.esol_diff, self.email_diff, self.order_diff, self.english_tab):
             widget.export_guard = self.ensure_export_allowed
 
         # 5. Status Bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Bereit. Bitte ESOL-Datei und/oder Rückmeldungsemail auswählen.")
+        self._update_case_ui()
 
     def _toggle_theme(self) -> None:
         self.is_dark_mode = not self.is_dark_mode
@@ -321,23 +393,173 @@ class MainWindow(QMainWindow):
         self.email_box.set_direct_text("demo_rueckweisung_email.eml", SAMPLE_EMAIL_REJECTION)
         self.status_bar.showMessage("Beispieldaten mit Abrechnungsfehlern geladen. Klicke auf 'Anonymisieren & Prüfen'!")
 
-    def _reset_all(self) -> None:
-        self.esol_box.clear()
-        self.email_box.clear()
-        self.ik_override_input.clear()
+    # ------------------------------------------------------------------
+    # Fallakte
+    # ------------------------------------------------------------------
+
+    def _current_mappings(self) -> List[MappingEntry]:
+        if self.current_result is not None:
+            return self.current_result.mappings
+        return self.case_state.mappings if self.case_state else []
+
+    def _update_case_ui(self) -> None:
+        if self.case_path is None:
+            self.case_label.setText("Keine Fallakte geöffnet")
+        else:
+            self.case_label.setText(f"Fall: {self.case_path.stem}{' *' if self._case_dirty else ''}")
+        self.case_label.setToolTip(str(self.case_path or ""))
+        self.save_case_btn.setEnabled(self.current_result is not None)
+
+    def _mark_case_dirty(self) -> None:
+        self._case_dirty = self.case_path is not None
+        self._update_case_ui()
+
+    def _may_leave_case(self) -> bool:
+        """Bei geoeffneter Fallakte mit neuen Zuordnungen vor dem Verwerfen fragen."""
+        if not (self.case_path and self._case_dirty and self.current_result):
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Fallakte speichern?",
+            f"Die Fallakte „{self.case_path.stem}“ hat neue Zuordnungen. Speichern?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            return self._store_case(self.case_path)
+        return reply == QMessageBox.StandardButton.No
+
+    def _open_case(self) -> None:
+        if not self._may_leave_case():
+            return
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Fallakte öffnen", str(casefile.default_dir()), f"Fallakten (*{casefile.SUFFIX})")
+        if name:
+            self.load_case(Path(name))
+
+    def load_case(self, path: Path) -> bool:
+        try:
+            state = casefile.load(path)
+        except (OSError, casefile.CaseFileError) as e:
+            QMessageBox.critical(self, "Fallakte nicht lesbar", str(e))
+            return False
+        self._clear_results()
+        self.case_path, self.case_state, self._case_dirty = path, state, False
+        self._update_case_ui()
+        self.status_bar.showMessage(
+            f"✓ Fallakte geöffnet: {len(state.mappings)} Zuordnungen. Neue Dateien erhalten dieselben "
+            "Pseudonyme, Antworten lassen sich im Reiter 'Rückübersetzung' zurückführen.")
+        return True
+
+    def _save_case(self) -> None:
+        if not self.current_result:
+            return
+        if not casefile.is_available():
+            QMessageBox.information(
+                self, "Nur unter Windows", "Fallakten werden mit dem Windows-Konto verschlüsselt.")
+            return
+        path = self.case_path
+        if path is None:
+            folder = casefile.default_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            name, _ = QFileDialog.getSaveFileName(
+                self, "Fallakte speichern", str(casefile.free_name(folder, "fall")),
+                f"Fallakten (*{casefile.SUFFIX})")
+            if not name:
+                return
+            path = Path(name)
+        self._store_case(path)
+
+    def _store_case(self, path: Path) -> bool:
+        if not self.current_result:
+            return False
+        if self._refresh_timer.isActive():
+            self.refresh_after_change()
+        state = self.current_result.case_state()
+        try:
+            path = casefile.save(state, path)
+        except (OSError, casefile.CaseFileError) as e:
+            QMessageBox.critical(self, "Fallakte nicht gespeichert", str(e))
+            return False
+        self.case_path, self.case_state, self._case_dirty = path, state, False
+        self._update_case_ui()
+        self.status_bar.showMessage(f"✓ Fallakte verschlüsselt gespeichert: {path}")
+        return True
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._may_leave_case():
+            event.accept()
+        else:
+            event.ignore()
+
+    # ------------------------------------------------------------------
+    # Dateien zuordnen, Stapel
+    # ------------------------------------------------------------------
+
+    def _route_file(self, box: FileDropBox, loaded: LoadedFile) -> bool:
+        """Auftragsdatei und Abrechnung sind am Inhalt sicher zu unterscheiden."""
+        if loaded.kind == KIND_ORDER and box is not self.order_box:
+            self.order_box.load_file(loaded.path)
+            self.status_bar.showMessage("Auftragsdatei erkannt und in das passende Feld geladen.")
+            return True
+        if box is self.order_box and loaded.kind != KIND_ORDER:
+            raise UnreadableInput(
+                f"„{loaded.path.name}“ ist keine Auftragsdatei (erwartet: 348 Stellen, Beginn 500000).")
+        return False
+
+    def _open_batch(self) -> None:
+        dialog = BatchDialog(self.ik_override_input.text().strip() or None, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_case:
+            self.open_batch_case(dialog.selected_case)
+
+    def open_batch_case(self, case: BatchCase) -> None:
+        """Fall aus dem Stapel laden und anonymisieren, um offene Stellen zu pruefen."""
+        if not self._reset_all():
+            return
+        if case.esol:
+            self.esol_box.load_file(case.esol)
+        if case.order:
+            self.order_box.load_file(case.order)
+        if case.emails:
+            self.email_box.load_file(case.emails[0])
+        self._run_anonymization()
+        if len(case.emails) > 1:
+            QMessageBox.information(
+                self, "Weitere E-Mails",
+                f"Der Fall hat {len(case.emails)} E-Mails, geladen ist die erste. Für die weiteren bitte "
+                "die Fallakte speichern und die nächste E-Mail in demselben Fall laden:\n\n"
+                + "\n".join(f"• {p.name}" for p in case.emails[1:]))
+
+    def _clear_results(self) -> None:
         self.esol_diff.set_content("", "")
         self.email_diff.set_content("", "")
+        self.order_diff.set_content("", "")
+        self.tabs.setTabVisible(self.tabs.indexOf(self.order_diff), False)
         self.mapping_widget.set_mappings(AnonymizationResult())
         self.english_tab.set_result(None)
+        self.reverse_tab.clear()
         self.save_files_btn.setEnabled(False)
         self.current_result = None
+
+    def _reset_all(self) -> bool:
+        if not self._may_leave_case():
+            return False
+        self.esol_box.clear()
+        self.email_box.clear()
+        self.order_box.clear()
+        self.ik_override_input.clear()
+        self._clear_results()
+        self.case_path, self.case_state, self._case_dirty = None, None, False
+        self._update_case_ui()
         self.status_bar.showMessage("Zurückgesetzt. Bereit für neue Dateien.")
+        return True
 
     def _run_anonymization(self) -> None:
         esol_text = self.esol_box.file_content
         email_text = self.email_box.file_content
+        order_text = self.order_box.file_content
 
-        if not esol_text.strip() and not email_text.strip():
+        if not (esol_text.strip() or email_text.strip() or order_text.strip()):
             QMessageBox.warning(
                 self,
                 "Keine Daten vorhanden",
@@ -350,19 +572,24 @@ class MainWindow(QMainWindow):
         self.engine = PseudoEngine(specified_practice_ik=specified_ik)
 
         try:
-            result = self.engine.process(esol_text=esol_text, email_text=email_text)
+            result = self.engine.process(
+                esol_text=esol_text, email_text=email_text, order_text=order_text, prior=self.case_state)
             self.current_result = result
+            self._mark_case_dirty()
+            self.reverse_tab.clear()
 
             # Update tabs
             self.esol_diff.set_content(result.original_esol, result.anonymized_esol)
             self.email_diff.set_content(result.original_email, result.anonymized_email)
+            self.order_diff.set_content(result.original_order, result.anonymized_order)
+            self.tabs.setTabVisible(self.tabs.indexOf(self.order_diff), bool(result.anonymized_order))
             self.mapping_widget.set_mappings(result)
             self.english_tab.set_result(result)
 
             self.save_files_btn.setEnabled(True)
 
             total = result.total_replacements
-            unique = len(result.mappings)
+            unique = len(result.used_mappings)
             base = (
                 f"Anonymisierung abgeschlossen: {unique} eindeutige Entitäten "
                 f"pseudonymisiert ({total} Gesamtersetzungen)."
@@ -395,6 +622,12 @@ class MainWindow(QMainWindow):
             )
             self._refresh_timer.start()
 
+    def _on_order_text_edited(self, text: str) -> None:
+        if self.current_result:
+            self.current_result.anonymized_order = text
+            self.status_bar.showMessage("✏️ Auftragsdatei manuell geändert.")
+            self._refresh_timer.start()
+
     def _on_english_report_edited(self, text: str) -> None:
         if self.current_result:
             self.current_result.english_report = text
@@ -421,6 +654,7 @@ class MainWindow(QMainWindow):
             return
         self.current_result.anonymized_esol = self.esol_diff.get_anonymized_text()
         self.current_result.anonymized_email = self.email_diff.get_anonymized_text()
+        self.current_result.anonymized_order = self.order_diff.get_anonymized_text()
         self.english_tab.show_local_report()
         self._recheck_only()
 
@@ -445,8 +679,10 @@ class MainWindow(QMainWindow):
         c_mail = self.email_diff.replace_text_globally(old_pseudo, new_pseudo)
         self.current_result.anonymized_esol = self.esol_diff.get_anonymized_text()
         self.current_result.anonymized_email = self.email_diff.get_anonymized_text()
+        self.current_result.anonymized_order = self.order_diff.get_anonymized_text()
 
-        total = c_esol + c_mail
+        total = c_esol + c_mail + self._replace_in_order(old_pseudo, new_pseudo)
+        self._mark_case_dirty()
         self.refresh_after_change()
         self.status_bar.showMessage(
             f"✓ Pseudonym manuell geändert: '{old_pseudo}' → '{new_pseudo}' ({total} Vorkommen in Texten aktualisiert)."
@@ -459,10 +695,12 @@ class MainWindow(QMainWindow):
 
         c_esol = self.esol_diff.replace_text_globally(entry.original, entry.pseudonym)
         c_mail = self.email_diff.replace_text_globally(entry.original, entry.pseudonym)
-        entry.count = max(1, c_esol + c_mail)
+        entry.count = max(1, c_esol + c_mail + self._replace_in_order(entry.original, entry.pseudonym))
+        self._mark_case_dirty()
 
         self.current_result.anonymized_esol = self.esol_diff.get_anonymized_text()
         self.current_result.anonymized_email = self.email_diff.get_anonymized_text()
+        self.current_result.anonymized_order = self.order_diff.get_anonymized_text()
         self.current_result.mappings.append(entry)
 
         self.refresh_after_change()
@@ -470,6 +708,10 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(
             f"✓ Neue Ersetzung hinzugefügt: '{entry.original}' → '{entry.pseudonym}' ({entry.count} Ersetzungen)."
         )
+
+    def _replace_in_order(self, old: str, new: str) -> int:
+        """Im Festsatz muss die Feldlaenge stimmen, sonst verschiebt sich der ganze Satz."""
+        return self.order_diff.replace_text_globally(old.ljust(len(new)), new.ljust(len(old)))
 
     def ensure_export_allowed(self) -> bool:
         """Prueft den aktuellen Stand und sperrt die Weitergabe bei offenen Funden.
@@ -485,6 +727,7 @@ class MainWindow(QMainWindow):
             self.refresh_after_change()
         self.current_result.anonymized_esol = self.esol_diff.get_anonymized_text()
         self.current_result.anonymized_email = self.email_diff.get_anonymized_text()
+        self.current_result.anonymized_order = self.order_diff.get_anonymized_text()
         self.current_result.english_report = self.english_tab.get_report_text()
         recheck(self.current_result)
         self.mapping_widget.refresh_suspicions()
@@ -529,18 +772,10 @@ class MainWindow(QMainWindow):
             return
 
         dest = Path(target_dir)
-        saved_files = []
 
         # Neutrale Dateinamen: Eingabedateien sind oft nach Patienten benannt.
         names = output_names(self.esol_box.file_path, self.email_box.file_path)
-        planned = []
-        if self.current_result.anonymized_esol:
-            planned.append(dest / names["esol"])
-        if self.current_result.anonymized_email:
-            planned.append(dest / names["email"])
-        if self.current_result.english_report and self.current_result.english_report.strip():
-            planned.append(dest / names["report"])
-
+        planned = planned_outputs(self.current_result, dest, names)
         existing = [p for p in planned if p.exists()]
         if existing:
             reply = QMessageBox.question(
@@ -556,24 +791,7 @@ class MainWindow(QMainWindow):
                 return
 
         try:
-            if self.current_result.anonymized_esol:
-                p_esol = dest / names["esol"]
-                try:
-                    p_esol.write_text(self.current_result.anonymized_esol, encoding="latin-1")
-                except UnicodeEncodeError:
-                    p_esol.write_text(self.current_result.anonymized_esol, encoding="utf-8")
-                saved_files.append(p_esol.name)
-
-            if self.current_result.anonymized_email:
-                p_mail = dest / names["email"]
-                p_mail.write_text(self.current_result.anonymized_email, encoding="utf-8")
-                saved_files.append(p_mail.name)
-
-            # Export English Summary & Translation file if available
-            if self.current_result.english_report and self.current_result.english_report.strip():
-                p_en = dest / names["report"]
-                p_en.write_text(self.current_result.english_report, encoding="utf-8")
-                saved_files.append(p_en.name)
+            saved_files = [p.name for p in write_outputs(self.current_result, dest, names)]
 
             QMessageBox.information(
                 self,
